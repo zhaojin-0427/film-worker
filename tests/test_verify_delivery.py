@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import tempfile
 import unittest
 import zipfile
@@ -153,3 +154,27 @@ class DeliveryTests(unittest.TestCase):
             verify.audio(path, "white", self.timeline)
         self.timeline["duration"] = "8192/48000"
         self.assertEqual(verify.audio(path, "white", self.timeline)["samples"], 8192)
+
+    @unittest.skipUnless(os.getenv("FILM_WORKER_TEST_MEDIA") == "1", "requires bundled FFmpeg")
+    def test_resampling_rebuilds_audio_pts_after_source_tick_jump(self):
+        from unittest.mock import patch
+        from film_worker import settings
+
+        path = self.root / "跳点.m4a"
+        with av.open(str(path), "w") as output:
+            stream = output.add_stream("aac", rate=44100)
+            for n in range(52):
+                frame = av.AudioFrame(format="fltp", layout="stereo", samples=1024)
+                frame.sample_rate, frame.pts = 44100, n * 1024 + int(n >= 20)
+                for plane in frame.planes:
+                    plane.update(bytes(plane.buffer_size))
+                output.mux(stream.encode(frame))
+            output.mux(stream.encode(None))
+        self.make()
+        target = self.root / "同步.mp4"
+        timeline = dict(self.timeline, audio_index=0, audio_offset="0")
+        tool = settings.resolve_tools(settings.DEFAULTS)["ffmpeg"]
+        with patch.dict(os.environ, FILM_WORKER_FFMPEG=tool):
+            media.add_audio(self.files / verify.WHITE, target, timeline, path)
+        media.check_audio_timing(target, timeline["duration"])
+        self.assertEqual(verify.audio(target, "white", timeline)["samples"], 57600)

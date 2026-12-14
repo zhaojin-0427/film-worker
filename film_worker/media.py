@@ -254,11 +254,25 @@ def add_audio(silent, destination, timeline, source):
     offset = round(Fraction(timeline["audio_offset"]) * 48000)
     shift = f"adelay={offset}S:all=1" if offset >= 0 else f"atrim=start_sample={-offset}"
     samples = round(Fraction(timeline["duration"]) * 48000)
+    # Preserve real gaps during resampling, then timestamp the actual 48 kHz
+    # samples. Source packet PTS can jump by one tick after rate conversion.
     ffmpeg("-i", silent, "-i", source, "-map", "0:v:0", "-c:v", "copy", "-map", f"1:{timeline['audio_index']}",
-           "-af", f"aresample=48000,{shift},asetpts=PTS-STARTPTS,apad,atrim=end_sample={samples}",
+           "-af", f"aresample=48000:async=1,{shift},apad,atrim=end_sample={samples},asetpts=N/SR/TB",
            "-ac", "2", "-ar", "48000", "-c:a", "aac", "-b:a", "320k", "-map_metadata", "-1",
            "-video_track_timescale", Fraction(timeline["time_base"]).denominator, "-movflags", "+faststart", destination)
     silent.unlink()
+
+
+def check_audio_timing(path, duration):
+    samples = 0
+    with av.open(str(path)) as container:
+        stream = container.streams.audio[0]
+        for frame in container.decode(stream):
+            if frame.is_corrupt or frame.pts is None or frame.pts * frame.time_base != Fraction(samples, 48000):
+                raise ValueError(f"音轨在第 {samples} 个采样点不连续：{path.name}")
+            samples += frame.samples
+        if not samples or abs(samples - round(Fraction(duration) * 48000)) > stream.codec_context.frame_size:
+            raise ValueError(f"音轨与画面时长不符：{path.name}")
 
 
 def validate_encoded(path, timeline, size, *, preview=False):
@@ -278,6 +292,8 @@ def validate_encoded(path, timeline, size, *, preview=False):
             tracks[0]["sample_rate"]) == 48000 and Fraction(tracks[0].get("start_time", "0")) == 0
     if not valid_audio:
         raise ValueError(f"编码后音轨核验失败：{path.name}")
+    if tracks:
+        check_audio_timing(path, timeline["duration"])
 
 
 def deliver(directory, source, job_name, version, timeline, destination, progress, white_frames=None):
