@@ -33,7 +33,7 @@ class DeliveryTests(unittest.TestCase):
                         actors=[dict(name="Dancer", armature="Dancer · 骨架", bones=11, parts=parts)],
                         tolerance=0.0001, max_matrix_error=1e-6)
 
-    def make(self, *, swap=False, black=False, shift=False, fewer=False, version=1):
+    def make(self, *, swap=False, black=False, shift=False, fewer=False, version=1, **review):
         size = (128, 72)
         sources = [Image.new("RGB", size, (v, 20, 10)) for v in (20, 110, 160, 230)]
         whites = [Image.new("RGB", size, "black" if black and n == 3 else "white") for n in range(4)]
@@ -55,7 +55,7 @@ class DeliveryTests(unittest.TestCase):
         media.write_json(self.files / "meta/motion/report.json", dict(source_sha256=sha, status="review", frame_count=4))
         media.write_json(self.files / "meta/rig.json", self.rig)
         report = dict(schema_version=version, job_id="test", type="local_batch", frame_count=4, source_sha256=sha,
-                      final_size=dict(width=128, height=72))
+                      final_size=dict(width=128, height=72), **review)
         archive = self.root / "delivery.zip"
         bundles.build(self.files, report, archive)
         with zipfile.ZipFile(archive) as zipped:
@@ -76,6 +76,15 @@ class DeliveryTests(unittest.TestCase):
         self.make(swap=True)
         for row in verify.verify(self.root)["rgb_mae_128x72"].values():
             self.assertGreater(row["mean"], row["other_reference"])
+
+    def test_unattended_delivery_only_requires_enabled_reviews(self):
+        (self.files / "meta/制作记录.md").write_text("白模制作员全段自检记录", encoding="utf-8")
+        for dual, review, missing in [(False, None, False), (True, None, True), (True, {"inspected": [1, 4]}, False)]:
+            self.make(production_method="codex_trial", environment={"model_evidence": "observed"},
+                      dual_role_review=dual, automatic_review=review)
+            result = verify.verify(self.root)
+            self.assertTrue(result["author_review_recorded"])
+            self.assertEqual(result["visual_review_required"], missing)
 
     def test_black_tail_in_lower_pane_and_white(self):
         self.make(black=True)

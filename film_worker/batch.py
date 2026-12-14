@@ -120,7 +120,12 @@ def job_disk_bytes(directory, request):
         command = [probe, "-v", "error", "-select_streams", "V:0", "-count_packets", "-show_entries",
                    "stream=width,height,sample_aspect_ratio,nb_frames,nb_read_packets:stream_side_data=rotation",
                    "-of", "json", request["paths"]["source_video"]]
-        result = subprocess.run(command, capture_output=True, check=True, timeout=30, creationflags=hardware.NO_WINDOW)
+        try:
+            result = subprocess.run(command, capture_output=True, check=True, timeout=30, creationflags=hardware.NO_WINDOW)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError("无法读取视频信息，文件可能已损坏或格式不受支持") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("读取视频信息超时") from exc
         streams = json.loads(result.stdout)["streams"]
         if not streams:
             raise ValueError("未找到视频流")

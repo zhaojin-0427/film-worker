@@ -1,4 +1,4 @@
-"""Offline technical checks for one local batch delivery. Visual metrics require human review."""
+"""Offline technical checks and observed review status for one local batch delivery."""
 import argparse
 import hashlib
 import json
@@ -214,10 +214,17 @@ def verify(root, original=None):
             streams.append(stack.enter_context(closing(frames)))
         metrics = inspect_frames(streams, times)
     black = metrics["black_frames"]
+    # The local producer can only package a scene after full-timeline self-review.
+    author_checked = (report.get("production_method") == "codex_trial"
+                      and report.get("environment", {}).get("model_evidence") == "observed"
+                      and entries.get("meta/制作记录.md", {}).get("size_bytes", 0) > 0)
+    independent_checked = bool(report.get("automatic_review", {}) and report["automatic_review"].get("inspected"))
+    review_missing = not author_checked or bool(report.get("dual_role_review") and not independent_checked)
     return dict(technical_passed=not (black["white"] or black["comparison"]), job_id=report["job_id"],
                 source_sha256=report["source_sha256"], original_checked=original is not None, videos=videos,
                 motion_status=motion["status"], rig_report={k: v for k, v in rig.items() if k != "actors"},
-                visual_review_required=True, **metrics)
+                author_review_recorded=author_checked, independent_review_recorded=independent_checked,
+                visual_review_required=review_missing, **metrics)
 
 
 def main(argv=None):

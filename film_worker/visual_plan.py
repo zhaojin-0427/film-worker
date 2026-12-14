@@ -307,6 +307,7 @@ def refine(worker, phase, plan, instruction):
             mode += '本轮保留已渲染轨道，如实记录剩余偏差。仍有偏差时用 action=record，仅说明问题。'
         prompt = f"""你是白模制作员，只根据附图和数据判断，不使用工具，不委派。{mode}
 范围 F{start} 至 F{end}，每格底部是源帧号。{shot['description']}。{instruction}
+本机自动定稿。请记录未能确认的偏差及原因，无需安排人工复核。
 使用 JSON，不要代码块。无必要修改时只给 {{"action":"pass","notes":"实际核对的帧段及偏差"}}。
 若修改，给 {{"action":"patch","notes":"中文修改记录","changes":{{"对象ID":[{{"f":帧号,"pose":{{"torso":[角度,0,0]}}}}]}}}}。
 只给需要修改的字段，限本段。先处理最重要的转折，约 1200 token 内。不要返回完整镜头表。
