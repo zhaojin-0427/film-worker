@@ -2,6 +2,7 @@
 import json
 import os
 import plistlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from film_worker import startup
 from film_worker.panel import update_allowed
@@ -18,6 +20,16 @@ from film_worker.settings import DEFAULTS, ROOT, validate_config
 
 
 class StartupTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin process group teardown")
+    def test_only_ignore_kill_denial_if_process_group_disappears(self):
+        tree = ProcessTree.__new__(ProcessTree)
+        tree.child = Mock(pid=123, returncode=0)
+        with patch("os.killpg", side_effect=[PermissionError, ProcessLookupError]) as kill:
+            tree.signal_group(signal.SIGKILL)
+            kill.assert_called_with(123, 0)
+        with patch("os.killpg", side_effect=PermissionError), self.assertRaises(PermissionError):
+            tree.signal_group(signal.SIGKILL)
+
     def test_macos_login_registration_is_scoped_and_reversible(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

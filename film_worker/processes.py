@@ -2,6 +2,7 @@
 import os
 import signal
 import subprocess
+import sys
 import time
 from pathlib import PureWindowsPath
 
@@ -151,3 +152,17 @@ class ProcessTree:
             os.killpg(self.child.pid, sig)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            if sys.platform != "darwin" or sig != signal.SIGKILL or self.child.returncode is None:
+                raise
+            # Darwin can return EPERM briefly when only terminated children remain.
+            # Probe existence only. Never suppress a denial for a group that still exists.
+            for delay in (.01, .03, .06):
+                time.sleep(delay)
+                try:
+                    os.killpg(self.child.pid, 0)
+                except ProcessLookupError:
+                    return
+                except PermissionError:
+                    continue
+            raise
