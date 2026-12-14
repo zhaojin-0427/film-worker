@@ -1,12 +1,12 @@
 {
-  "version": "0.1.4",
-  "sequence": 5,
+  "version": "0.1.5",
+  "sequence": 6,
   "platforms": [
     "macos-arm64",
     "windows-x86_64"
   ],
   "protocol": 1,
   "state_format": 1,
-  "lock_sha256": "0168f7cb7e66a65f65dda5f8ca4d259ead26af078c4251c80a20205f96bc7d68",
-  "update_remote": "https://github.com/zgw494294-blip/film-worker.git"
+  "lock_sha256": "ed06823d760465de07e03af5821e8e877de1ef252656f50e8c94a470b8986526",
+  "update_remote": "https://github.com/zhaojin-0427/film-worker.git"
 }

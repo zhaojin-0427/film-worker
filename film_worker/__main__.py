@@ -16,6 +16,11 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("run", help="运行后台执行服务")
     sub.add_parser("doctor", help="核对本机制作工具")
+    batch = sub.add_parser("batch", help="本地批量制作并交付，无需管理服务")
+    batch.add_argument("inputs", type=Path, nargs="+", help="视频或包含视频的目录")
+    batch.add_argument("--output", type=Path, help="交付目录，默认使用数据目录中的 deliveries")
+    batch.add_argument("--models", type=Path, help="动作分析模型目录")
+    batch.add_argument("--retries", type=int, choices=range(4), default=1, help="每单异常重试次数")
     panel = sub.add_parser("panel", help="打开本机控制界面")
     panel.add_argument("--port", type=int, default=0)
     panel.add_argument("--no-browser", action="store_true")
@@ -35,6 +40,13 @@ def main():
     root = args.data.expanduser().resolve()
     config = root / "config.json"
     try:
+        if args.action == "batch":
+            from .batch import run_batch
+            cfg = load(config)
+            if args.models:
+                cfg["motion_models"] = str(args.models.resolve())
+            with instance_lock(root / "batch"):
+                return run_batch(root, cfg, args.inputs, args.output or root / "deliveries", args.retries)
         if args.action == "doctor":
             tools = resolve_tools(load(config))
             print(json.dumps({"tools": tools, "versions": inspect_tools(tools)}, ensure_ascii=False, indent=2))
@@ -59,7 +71,7 @@ def main():
             token = read_token(root)
             if not token:
                 raise ValueError("请在本机控制面板保存建模 Token")
-            with instance_lock(root):
+            with instance_lock(root), instance_lock(root / "batch"):
                 scheduler = Scheduler(load(config), root, token, test_http=args.test_http)
                 try:
                     scheduler.run()

@@ -1,0 +1,4 @@
+# Optional CPU pose extraction. Install alongside the worker's av and Pillow.
+numpy==2.2.6
+opencv-python-headless==4.12.0.88
+onnxruntime==1.23.2

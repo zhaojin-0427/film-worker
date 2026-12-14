@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+from film_worker import bundles
 from film_worker.protocol import Interrupted, LOCAL_REVIEW_MODE, REVIEW_STORAGE_HEADER
 from film_worker.scheduler import Scheduler, WorkFailure
 from film_worker.settings import DEFAULTS, atomic_json, environment, object_hash
@@ -63,6 +64,7 @@ class ProductionMock(ThreadingHTTPServer):
         self.completed = []
         self.commit_calls = {}
         self.hold_commits = set()
+        self.hold_status = set()
         self.hold_uploads = set()
         self.upload_calls = set()
         self.stop_work = {}
@@ -85,16 +87,24 @@ class ProductionMock(ThreadingHTTPServer):
             return [r for r in receipt["artifacts"] if r["role"] in roles]
 
     def schedule(self, kind, version, *, slug=None, job="job1", attempt=1, drop_reply=False,
-                 artifacts=None, export_quality=None, legacy_profile=False, review_storage=None):
+                 artifacts=None, export_quality=None, legacy_profile=False, review_storage=None, policy=None):
         work = f"work-{slug or kind}"
-        artifacts = artifacts or [dict(artifact_id="asset", role=role, sha256=sha(self.input), size_bytes=len(self.input),
-                          media_type="application/octet-stream")
-                     for role in ("source_video",)]
+        roles = ["source_video"]
+        if kind != "prepare":
+            roles.extend(("version_manifest", "source_timeline", "approval_manifest"))
+        if artifacts is None:
+            artifacts = [dict(artifact_id="asset", role=role, sha256=sha(self.input), size_bytes=len(self.input),
+                              media_type="application/octet-stream") for role in roles if role != "version_manifest"]
+            if "version_manifest" in roles:
+                frozen = dict(job_id=job, version=version, frame_count=3, scene_sha256=sha(b"fixture-scene"))
+                artifacts.append(self.store("version_manifest", json.dumps(frozen).encode(), "application/json"))
         order = dict(schema_version=1, job_id=job, work_id=work, kind=kind,
                      base_version=None if kind=="prepare" else (version-1 if kind=="revise" else version),
                      target_version=version, artifacts=artifacts)
         if legacy_profile:
             order["profile"] = self.profile
+        if policy:
+            order["production_policy"] = policy
         if export_quality is not None:
             order["export_quality"] = export_quality
         if review_storage is not None:
@@ -173,6 +183,8 @@ class Fixture(BaseHTTPRequestHandler):
                 return self.answer(204, **{"Retry-After":"1"})
             if path.startswith("jobs/") and "/status?work_id=" in path:
                 work = path.split("=")[-1]
+                if work in server.hold_status:
+                    return self.answer(503, {"code": "unavailable", "retryable": True})
                 attempt = server.attempts[work]
                 state = attempt["state"]
                 version = attempt["assignment"]["input_manifest"]["target_version"]
@@ -308,8 +320,11 @@ def mock_service():
 
 @contextmanager
 def node_running(config, root, produce):
-    with patch("film_worker.scheduler.resolve_tools", return_value={}), patch(
-            "film_worker.scheduler.inspect_tools", return_value=VERSIONS), patch.object(Scheduler, "produce", produce):
+    with (patch("film_worker.scheduler.resolve_tools", return_value={}),
+          patch("film_worker.scheduler.inspect_tools", return_value=VERSIONS),
+          patch("film_worker.hardware.memory_mib", return_value=(16384, 8192)),
+          patch("film_worker.hardware.os.cpu_count", return_value=8),
+          patch.object(Scheduler, "produce", produce)):
         node = Scheduler(config, root, "fixture", test_http=True)
         worker = threading.Thread(target=node.run)
         worker.start()
@@ -324,33 +339,210 @@ def node_running(config, root, produce):
 
 def node_config(service, slots=1):
     return {**DEFAULTS, "node_key":"fixture", "server":f"http://127.0.0.1:{service.server_port}",
-            "disk_reserve_gib":1, "slots":slots}
+            "disk_reserve_gib":1, "slots":slots, "performance_preset":"manual"}
 
 
 production = Scheduler.produce
 
 
-def fixture_outputs(node, assignment, profile, paths, directory, transfer, progress):
+def fixture_delivery(directory, assignment, result, *, scene=b"fixture-scene", white=None):
+    proof = result["final_verification"]
+    delivery = directory / "delivery"
+    files = {"model_3d/scene.blend": scene, "model_3d/rigged.blend": b"additional rig",
+             "target/source.mp4": b"fixture-input",
+             "white_model/white.mp4": white or Path(result["outputs"]["white_video"]).read_bytes(),
+             "comparison/comparison.mp4": Path(result["outputs"]["comparison_video"]).read_bytes()}
+    for name, content in files.items():
+        (delivery / name).parent.mkdir(exist_ok=True, parents=True)
+        (delivery / name).write_bytes(content)
+    index = dict(job_id=assignment["job_id"], version=assignment["input_manifest"]["target_version"],
+                 final_size=proof["white_size"], **{key: proof[key] for key in (
+                     "approval_manifest_sha256", "version_manifest_sha256", "timeline_sha256")})
+    bundles.build(delivery, index, Path(result["outputs"]["delivery_bundle"]))
+
+
+def fixture_outputs(node, assignment, profile, paths, directory, transfer, progress, *, alter=None):
     env = environment(node.cfg, node.versions, profile)
     outputs = {}
     scene_sha = sha(b"fixture-scene")
+    order = assignment["input_manifest"]
+    inputs = {item["role"]: item["sha256"] for item in order["artifacts"]}
     for role in ROLES[assignment["kind"]]:
         path = directory/(role+".bin")
-        if role == "version_manifest":
-            atomic_json(path, dict(frame_count=3, scene_sha256=scene_sha))
-        else:
+        if role != "version_manifest":
             path.write_bytes((role+assignment["kind"]).encode())
         outputs[role] = str(path)
-    result = dict(outputs=outputs, environment=env,
-                  automatic_review=dict(scene_sha256=scene_sha, inspected=[1],
-                                        outputs_sha256={role: sha(Path(path).read_bytes()) for role, path in outputs.items()}))
+    result = dict(outputs=outputs, environment=env)
     if assignment["kind"] == "finalize":
-        result["final_verification"] = dict(frame_count=3, scene_sha256=scene_sha, pts_verified=True, audio_verified=True)
+        result["final_verification"] = dict(frame_count=3, scene_sha256=scene_sha, pts_verified=True, audio_verified=True,
+            verified_review_frames=3, white_frame_count=3, comparison_frame_count=3,
+            version_manifest_sha256=inputs["version_manifest"], approval_manifest_sha256=inputs["approval_manifest"],
+            timeline_sha256=inputs["source_timeline"], render_source="approved_native_white",
+            white_size=dict(width=1920, height=1080), comparison_size=dict(width=1920, height=2160))
+        fixture_delivery(directory, assignment, result)
+    else:
+        checksums = {role + "_sha256": sha(Path(outputs[role]).read_bytes())
+                     for role in ("scene_bundle", "review_bundle", "shot_metadata", "production_report")}
+        timeline = sha(Path(outputs["source_timeline"]).read_bytes()) if "source_timeline" in outputs else inputs["source_timeline"]
+        atomic_json(Path(outputs["version_manifest"]), dict(frame_count=3, scene_sha256=scene_sha, **checksums,
+            job_id=order["job_id"], version=order["target_version"], source_sha256=inputs["source_video"],
+            input_manifest_sha256=assignment["input_manifest_sha256"], timeline_sha256=timeline,
+            frames=[dict(number=i, review_signature=sha(bytes([i]))) for i in (1, 2, 3)]))
+    result["verified_sha256"] = {role: sha(Path(path).read_bytes()) for role, path in outputs.items()}
+    if node.review_settings(directory)["dual_role_review"]:
+        result["automatic_review"] = dict(scene_sha256=scene_sha, inspected=[1], evidence_sha256=sha(b"review"),
+            outputs_sha256={role: sha(Path(path).read_bytes()) for role, path in outputs.items()})
+    if alter:
+        alter(result)
     atomic_json(directory/"result.json", result)
     return production(node, assignment, profile, paths, directory, transfer, progress)
 
 
 class WorkerFlow(unittest.TestCase):
+    def test_delivery_cannot_change_after_verification_or_diverge_from_frozen_scene(self):
+        with tempfile.TemporaryDirectory() as folder, mock_service() as service:
+            swapped = service.schedule("finalize", 1, slug="swapped-video")
+            missing = service.schedule("finalize", 1, slug="missing-evidence")
+            mismatched = service.schedule("finalize", 1, slug="other-zip-video")
+            forged = service.schedule("finalize", 1, slug="other-scene")
+            good = service.schedule("finalize", 1, slug="valid")
+
+            def produce(node, assignment, profile, paths, directory, transfer, progress):
+                def alter(result):
+                    work = assignment["work_id"]
+                    if work == swapped:
+                        Path(result["outputs"]["white_video"]).write_bytes(b"x" * len(b"white_videofinalize"))
+                    elif work == missing:
+                        del result["verified_sha256"]
+                    elif work in {mismatched, forged}:
+                        if work == forged:
+                            result["final_verification"]["scene_sha256"] = sha(b"a different project")
+                            fixture_delivery(directory, assignment, result, scene=b"a different project")
+                        else:
+                            fixture_delivery(directory, assignment, result, white=b"not the verified video")
+                        result["verified_sha256"]["delivery_bundle"] = sha(Path(result["outputs"]["delivery_bundle"]).read_bytes())
+
+                return fixture_outputs(node, assignment, profile, paths, directory, transfer, progress, alter=alter)
+
+            with node_running(node_config(service), Path(folder), produce) as node:
+                self.wait_for(lambda: good in service.completed, node)
+                self.assertEqual(service.upload_calls, {good})
+                for work in (swapped, missing, mismatched, forged):
+                    self.assertEqual(service.attempts[work]["error"]["code"], "integrity_failed")
+
+    def test_lost_commit_and_status_leave_durable_body_for_reconciliation(self):
+        for accepted in (False, True):
+            with (self.subTest(accepted=accepted), tempfile.TemporaryDirectory() as folder, mock_service() as service,
+                  patch("film_worker.protocol.TRANSFER_BACKOFF", ())):
+                work = service.schedule("prepare", 1, drop_reply=accepted)
+                service.hold_status.add(work)
+                if not accepted:
+                    service.hold_commits.add(work)
+                with node_running(node_config(service), Path(folder), fixture_outputs) as node:
+                    self.wait_for(lambda: any(row["pending"] and row["message"] for row in node.state.rows())
+                                  and not node.summary()["active"], node)
+                    self.assertEqual(node.state.rows()[0]["status"], "active")
+                    with service.mutex:
+                        service.hold_status.clear()
+                        service.hold_commits.clear()
+                    node.recover_requested.set()
+                    self.wait_for(lambda: node.state.rows()[0]["status"] == "succeeded", node)
+                    calls = service.commit_calls[work]
+                    self.assertEqual(len(calls), 1 if accepted else 2)
+                    self.assertEqual(calls[0], calls[-1])
+                    self.assertNotIn("error", service.attempts[work])
+
+    def test_unattended_failures_release_the_only_slot_and_preserve_policy(self):
+        with (tempfile.TemporaryDirectory() as folder, mock_service() as service,
+              patch("film_worker.protocol.TRANSFER_BACKOFF", (.01, .01))):
+            root = Path(folder)
+            policy = service.schedule("prepare", 1, slug="formal", policy="human_required")
+            damaged = service.schedule("prepare", 1, slug="damaged")
+            atomic_json(root / "work" / damaged / "1/review-settings.json", {"dual_role_review": "off"})
+            missing = service.schedule("finalize", 1, slug="missing-audio")
+            corrupt = service.schedule("prepare", 1, slug="corrupt-version")
+            offline = service.schedule("prepare", 1, slug="offline")
+            service.hold_commits.add(offline)
+            good = service.schedule("prepare", 1, slug="next")
+            calls = []
+
+            def produce(node, assignment, *args):
+                work = assignment["work_id"]
+                calls.append(work)
+
+                def alter(result):
+                    if work == missing:
+                        result["final_verification"]["audio_verified"] = False
+                    elif work == corrupt:
+                        Path(result["outputs"]["shot_metadata"]).write_bytes(b"changed after manifest")
+
+                return fixture_outputs(node, assignment, *args, alter=alter)
+
+            with node_running(node_config(service), root, produce) as node:
+                self.wait_for(lambda: service.completed == [good], node)
+                self.assertEqual(node.summary()["hardware"]["limits"]["slots"], 1)
+                self.assertEqual(calls, [missing, corrupt, offline, good])
+                self.assertEqual(service.upload_calls, {offline, good})
+                for work in (policy, damaged, missing, corrupt):
+                    self.assertEqual(service.attempts[work]["state"], "failed")
+                    self.assertFalse(service.attempts[work]["error"]["retryable"])
+                self.assertEqual(service.attempts[missing]["error"]["code"], "integrity_failed")
+                self.assertEqual(service.attempts[corrupt]["error"]["code"], "integrity_failed")
+                self.assertTrue(service.attempts[offline]["error"]["retryable"])
+                self.assertEqual(len(service.commit_calls[offline]), 3)
+                self.assertFalse(list(root.rglob("local-review.json")))
+                self.assertFalse((root / "local-approvals").exists())
+
+    def test_malformed_attempt_in_database_does_not_block_new_claims(self):
+        with tempfile.TemporaryDirectory() as folder, mock_service() as service:
+            root = Path(folder)
+            state = State(root)
+            with state.connection() as db:
+                db.execute("INSERT INTO attempts(work, number, assignment) VALUES ('broken', 1, '{')")
+            work = service.schedule("prepare", 1)
+            with node_running(node_config(service), root, fixture_outputs) as node:
+                self.wait_for(lambda: service.completed == [work], node)
+                broken = next(row for row in node.summary()["history"] if row["work_id"] == "broken")
+                self.assertEqual(broken["status"], "failed")
+                self.assertIn("损坏", broken["message"])
+                self.assertTrue(all(row["work"] != "broken" for row in state.rows(only_open=True)))
+
+    def test_lost_reply_after_last_retry_uses_server_receipt(self):
+        with (tempfile.TemporaryDirectory() as folder, mock_service() as service,
+              patch("film_worker.protocol.TRANSFER_BACKOFF", ())):
+            work = service.schedule("prepare", 1, drop_reply=True)
+            with node_running(node_config(service), Path(folder), fixture_outputs) as node:
+                self.wait_for(lambda: any(row["status"] == "succeeded" for row in node.state.rows()), node)
+                self.assertEqual(len(service.commit_calls[work]), 1)
+                self.assertNotIn("error", service.attempts[work])
+
+    def test_changed_review_mode_rejects_older_checkpoint_and_missing_evidence(self):
+        with tempfile.TemporaryDirectory() as folder, mock_service() as service:
+            root = Path(folder)
+            config = node_config(service)
+            work = service.schedule("prepare", 1)
+            service.hold_uploads.add(work)
+            with node_running(config, root, fixture_outputs) as node:
+                self.wait_for(lambda: work in service.upload_calls, node)
+            with service.mutex:
+                service.hold_uploads.clear()
+                service.upload_calls.clear()
+            config["dual_role_review"] = True
+            service.schedule("prepare", 1, attempt=2)
+            good = service.schedule("prepare", 1, slug="approved")
+            calls = []
+
+            def produce(node, assignment, *args):
+                calls.append(assignment["work_id"])
+                alter = (lambda result: result.pop("automatic_review")) if assignment["work_id"] == work else None
+                return fixture_outputs(node, assignment, *args, alter=alter)
+
+            with node_running(config, root, produce) as node:
+                self.wait_for(lambda: good in service.completed, node)
+                self.assertEqual(calls, [work, good])
+                self.assertEqual(service.upload_calls, {good})
+                self.assertEqual(service.attempts[work]["error"]["code"], "integrity_failed")
+
     def test_sqlite_contention_is_reported_as_transient(self):
         with tempfile.TemporaryDirectory() as folder:
             state = State(Path(folder))

@@ -77,15 +77,36 @@ def get_python(target_id, cache, provided_path):
     return (store / exact).resolve(strict=True)
 
 
-def package_wheels(runtimes, target, cache):
+def target_packages(target):
+    # Follow only reachable dependencies: Windows-only libraries also pull in unmarked wheels.
     lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    packages = {package["name"]: package for package in lock["package"]}
+    if len(packages) != len(lock["package"]):
+        raise ValueError("锁文件包含同名依赖的多个版本，无法唯一选择 wheel")
+    pending = ["film-worker"]
+    required = set()
+    while pending:
+        name = pending.pop()
+        if name in required:
+            continue
+        required.add(name)
+        for dependency in packages[name].get("dependencies", []):
+            marker = dependency.get("marker")
+            if marker == "sys_platform == 'win32'":
+                if not target.startswith("windows"):
+                    continue
+            elif marker:
+                raise ValueError(f"不支持的依赖平台条件 {marker}")
+            pending.append(dependency["name"])
+    return [packages[name] for name in sorted(required - {"film-worker"})]
+
+
+def package_wheels(runtimes, target, cache):
     wheeldir = runtimes / "wheels"
     wheeldir.mkdir()
     lines = []
     sources = []
-    for package in lock["package"]:
-        if package["name"] == "film-worker" or (package["name"] == "pywin32" and not target.startswith("windows")):
-            continue
+    for package in target_packages(target):
         def score(file):
             name = PurePosixPath(urlsplit(file["url"]).path).name
             python, abi, platforms = name.removesuffix(".whl").rsplit("-", 3)[-3:]
@@ -137,11 +158,11 @@ def bundle(args):
     with tempfile.TemporaryDirectory(prefix=f"film-portable-{target}-") as temp:
         project = Path(temp) / "film-worker"
         project.mkdir()
-        for name in ("README.md", "pyproject.toml", "uv.lock", "install_runtime.py", "contract.openapi.yaml",
-                     "启动执行端.cmd", "启动执行端.command"):
+        for name in ("README.md", "pyproject.toml", "uv.lock", "install_runtime.py", "requirements-motion.txt",
+                     "contract.openapi.yaml", "启动执行端.cmd", "启动执行端.command"):
             shutil.copy2(ROOT / name, project / name)
         (project / "docs").mkdir()
-        for filename in ("服务端同机审片接入.md", "服务端返修增量接入.md"):
+        for filename in ("服务端同机审片接入.md", "服务端返修增量接入.md", "motion.md"):
             handoff = Path("docs") / filename
             shutil.copy2(ROOT / handoff, project / handoff)
         for name in ("release.json", "release.allowed_signers"):
@@ -149,12 +170,11 @@ def bundle(args):
                 shutil.copy2(ROOT / name, project / name)
         batch = project / "启动执行端.cmd"
         batch.write_text(batch.read_text(encoding="utf-8"), encoding="utf-8", newline="\r\n")
-        shutil.copytree(ROOT / "film_worker", project / "film_worker",
-                        ignore=shutil.ignore_patterns("._*", "__pycache__", ".DS_Store"))
+        ignore = shutil.ignore_patterns("._*", "__pycache__", ".DS_Store", "*.onnx", "*.onnx.data")
+        shutil.copytree(ROOT / "film_worker", project / "film_worker", ignore=ignore)
         runtime = project / "runtime"
         runtime.mkdir()
-        shutil.copytree(python, runtime / "python", ignore=shutil.ignore_patterns("._*", "__pycache__", ".DS_Store"),
-                        ignore_dangling_symlinks=True)
+        shutil.copytree(python, runtime / "python", ignore=ignore, ignore_dangling_symlinks=True)
         get_uv(cache, uv_tag, uv_sha, runtime, windows)
         origin = [{"name": "CPython", "version": PYTHON, "source": "uv managed python-build-standalone",
                    "license": "PSF，见 runtime/python 内置许可证"},
@@ -172,7 +192,7 @@ def bundle(args):
                     if PurePosixPath(name).name != name or "\\" in name or sha(args.tools/name) != checksum:
                         raise ValueError(f"随包工具与构建清单不符 {name}")
             origin.extend(components)
-            shutil.copytree(args.tools, runtime/"tools",ignore=shutil.ignore_patterns("._*", ".DS_Store", "__pycache__"))
+            shutil.copytree(args.tools, runtime / "tools", ignore=ignore)
         manifest = {"target": target, "schema": 1, "components": origin, "files": file_records(runtime)}
         (runtime / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         output = args.output / f"电影复刻执行端-{target}.zip"

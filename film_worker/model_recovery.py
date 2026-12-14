@@ -8,11 +8,12 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from .model import evidence
+from .model import evidence, verify_profile
 from .processes import ProcessTree
 from .settings import atomic_json as write_state
 
 STALL_SECONDS = 180
+MAX_PHASE_SECONDS = 6 * 60 * 60
 BACKOFF = (30, 120)
 POLL_SECONDS = 2
 MANUAL_WAIT_SECONDS = 15 * 60
@@ -69,11 +70,12 @@ class ResumeLease:
     def grant(self, ticket, deadline):
         write_state(self.folder / "lease-permit.json", {"owner": self.owner, "ticket": ticket, "deadline": deadline})
 
-    def confirm(self):
+    def confirm(self, check):
         ticket = uuid.uuid4().hex
         write_state(self.folder / "lease-request.json", {"owner": self.owner, "ticket": ticket})
         limit = time.monotonic() + LEASE_CONFIRM_SECONDS
         while time.monotonic() < limit:
+            check()
             permit = read_state(self.folder / "lease-permit.json")
             expiry = permit.get("deadline")
             if ((permit.get("owner"), permit.get("ticket")) == (self.owner, ticket)
@@ -183,7 +185,7 @@ def codex_process(command, *, cwd, env, log, stdin):
 
 
 class CodexRecovery:
-    def __init__(self, root, phase, input_hash, *, lease_owner=None, unattended=False, journal=None, context_hash=None):
+    def __init__(self, root, phase, input_hash, *, lease_owner=None, unattended=True, journal=None, context_hash=None):
         folder = location(root)
         self.folder = folder / journal if journal else folder
         self.lease = ResumeLease(folder, lease_owner) if lease_owner else None
@@ -220,18 +222,30 @@ class CodexRecovery:
         self.publish("timed_out", wait_id=None)
         raise RecoveryTimeout(f"Codex 人工接回等待超时（{REASONS[reason]}），工程已保留")
 
-    def run(self, command, *, cwd, env, prompt, resume_prompt, log_path, initial_session=None, deadline=None, cancelled=None):
+    def run(self, command, *, cwd, env, prompt, resume_prompt, log_path, initial_session=None, deadline=None,
+            cancelled=None, profile=None):
+        if deadline is None:
+            deadline = time.monotonic() + MAX_PHASE_SECONDS
+
+        def check():
+            if cancelled and cancelled.is_set():
+                raise RecoveryTimeout("Codex 任务已取消")
+            if time.monotonic() >= deadline:
+                self.publish("timed_out", reason="timeout", retry_at=None, wait_id=None)
+                raise RecoveryTimeout("Codex 任务超过等待时限，工程已保留")
+
         session = self.data["session_id"] or initial_session
         if self.data["state"] == "waiting":
             self.wait_for_user(self.data["reason"])
         elif self.data["state"] == "backoff":
-            self.wait_for_retry(self.data["retry_at"])
+            self.wait_for_retry(self.data["retry_at"], check)
         elif self.data["state"] == "timed_out":
-            raise RecoveryTimeout(f"Codex 人工接回等待超时（{REASONS[self.data['reason']]}），工程已保留")
+            raise RecoveryTimeout(f"Codex 接回未成功（{REASONS[self.data['reason']]}），工程已保留")
         while True:
+            check()
             if session and self.lease is not None:
                 self.publish("checking_lease", session_id=session, retry_at=None)
-                self.lease.confirm()
+                self.lease.confirm(check)
             self.publish("resuming" if session else "running", session_id=session, retry_at=None)
             args = command(session)
             with log_path.open("ab") as output, log_path.open("rb") as log:
@@ -241,8 +255,7 @@ class CodexRecovery:
                     with codex_process(args, cwd=cwd, env=env, log=output, stdin=stdin) as (child, has_children):
                         while True:
                             now = time.monotonic()
-                            if (cancelled and cancelled.is_set()) or (deadline is not None and now >= deadline):
-                                raise RecoveryTimeout("Codex 审核已取消或超过等待时限")
+                            check()
                             parser.read(log, start, now)
                             self.observe(parser)
                             code = child.poll()
@@ -265,6 +278,8 @@ class CodexRecovery:
                 if code == 0:
                     log.seek(start)
                     actual = evidence(log.read(32768).decode("utf-8", "replace"))
+                    if profile:
+                        verify_profile(profile, actual)
                     self.publish("completed", reason=None, evidence=actual)
                     return actual
             session = parser.session
@@ -272,12 +287,14 @@ class CodexRecovery:
             if reason in {"auth", "missing_session"}:
                 self.wait_for_user(reason)
             elif reason in {"connection", "timeout", "rate_limit"}:
-                if session and self.data["used"] < len(BACKOFF):
+                # A network failure can precede the CLI's first session header. Only
+                # repeat the original prompt if no agent work has started yet.
+                if (session or not parser.last_activity) and self.data["used"] < len(BACKOFF):
                     next_at = time.time() + BACKOFF[self.data["used"]]
                     self.publish("backoff", reason=reason, retry_at=next_at, used=self.data["used"] + 1)
-                    self.wait_for_retry(next_at)
+                    self.wait_for_retry(next_at, check)
                 else:
-                    self.wait_for_user(reason if session else "missing_session")
+                    self.wait_for_user(reason if session or not parser.last_activity else "missing_session")
             else:
                 raise RuntimeError(f"{self.data['phase']} 退出码 {code}，详见本机日志")
 
@@ -292,6 +309,7 @@ class CodexRecovery:
             self.publish(state, **fields)
 
     @staticmethod
-    def wait_for_retry(timestamp):
+    def wait_for_retry(timestamp, check):
         while (remaining := timestamp - time.time()) > 0:
+            check()
             time.sleep(min(POLL_SECONDS, remaining))

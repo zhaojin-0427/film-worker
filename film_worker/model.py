@@ -4,6 +4,27 @@ import os
 import re
 import subprocess
 import tempfile
+from pathlib import Path
+
+
+ROLES = json.loads(Path(__file__).with_name("roles.json").read_text(encoding="utf-8"))
+
+
+def production_profile(profile, role):
+    """Keep the configured gateway routing prefix, pin Windows production to the agreed model."""
+    result = dict(profile)
+    if os.name == "nt":
+        selected = result.get("codex_model") or ROLES["model"]
+        if selected.split("/")[-1] != ROLES["model"]:
+            raise ValueError(f"{role}要求 {ROLES['model']}，当前配置为 {selected}")
+        result.update(codex_model=selected, reasoning_effort=ROLES["production"][role])
+    return result
+
+
+def verify_profile(profile, observed):
+    for field in ("codex_model", "codex_provider", "reasoning_effort"):
+        if profile.get(field) and observed.get(field) != profile[field]:
+            raise ValueError(f"实际模型配置未核实：{field} 与要求不符")
 
 def command_environment(environment):
     env = dict(environment)
@@ -19,7 +40,8 @@ def options(binary, config, directory, *, sandbox, job_root=None, blender_config
     command = [binary, "exec", "--skip-git-repo-check",
                "-c", 'approval_policy="never"', "-c", "project_doc_max_bytes=0",
                "-c", 'web_search="disabled"',
-               "--disable", "hooks", "--disable", "memories", "--disable", "plugins"]
+               "--disable", "hooks", "--disable", "memories", "--disable", "plugins",
+               "-c", "agents.max_depth=0"]
     command += ["--sandbox", sandbox, "-c", "sandbox_workspace_write.network_access=false"]
     if job_root is not None:
         command += ["--add-dir", str(job_root)]
@@ -44,6 +66,7 @@ def evidence(header):
 
 
 def test(binary, profile):
+    profile = production_profile(profile, "白模制作员")
     with tempfile.TemporaryDirectory(prefix="film-model-test-") as directory:
         command = [*options(binary, profile, directory, sandbox="read-only"), "只回答 FILM_WORKER_OK"]
         env = command_environment(os.environ)
@@ -55,6 +78,5 @@ def test(binary, profile):
         observed = evidence(output.stderr[:32768])
         if "FILM_WORKER_OK" not in output.stdout:
             raise ValueError("Codex 未返回预期验证结果")
-        if any(value and profile.get(field) and value != profile[field] for field, value in observed.items()):
-            raise ValueError("实际模型或推理配置与本机设置不符")
+        verify_profile(profile, observed)
         return {"reply":"FILM_WORKER_OK", "observed":observed}

@@ -12,12 +12,13 @@ import unittest
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from film_worker import bundles, production, quality
 from film_worker.processes import ProcessTree
-from film_worker.protocol import Client, Transfer
+from film_worker.protocol import Client, Interrupted, ProtocolError, Transfer
 from film_worker.settings import DEFAULTS, object_hash, registration
-from film_worker.state import State
+from film_worker.state import State, slot
 
 
 def sha(data):
@@ -104,6 +105,23 @@ class MockHandler(BaseHTTPRequestHandler):
 
 
 class TransferTests(unittest.TestCase):
+    def test_transient_retry_budget_auth_failure_and_cancellation(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("film_worker.protocol.TRANSFER_BACKOFF", (.01, .01)):
+            assignment = dict(work_id="w1", lease=dict(lease_id="lease", attempt=1, fence=2))
+            transfer = Transfer(None, assignment, threading.Event(), Path(tmp) / "cache")
+            transient = Mock(side_effect=TimeoutError)
+            with self.assertRaisesRegex(ProtocolError, "network_unavailable"):
+                transfer.retry(transient)
+            self.assertEqual(transient.call_count, 3)
+            auth = Mock(side_effect=ProtocolError(403, "denied", True))
+            with self.assertRaisesRegex(ProtocolError, "denied"):
+                transfer.retry(auth)
+            auth.assert_called_once()
+            transfer.stop.set()
+            with self.assertRaises(Interrupted):
+                transfer.retry(auth)
+            auth.assert_called_once()
+
     def test_range_resume_and_exact_multipart_wire_format(self):
         with tempfile.TemporaryDirectory() as tmp, MockServer() as server:
             thread = threading.Thread(target=server.serve_forever)
@@ -132,6 +150,14 @@ class TransferTests(unittest.TestCase):
 
 
 class ProcessTests(unittest.TestCase):
+    def test_render_slot_reports_exclusive_device_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with slot(root, "render", 2) as first, slot(root, "render", 2) as second:
+                self.assertEqual((first, second), (0, 1))
+            with slot(root, "render", 2) as again:
+                self.assertEqual(again, 0)
+
     def test_closing_tree_kills_grandchild_after_leader_exit(self):
         with tempfile.TemporaryDirectory(prefix="worker-process-") as tmp:
             root = Path(tmp)

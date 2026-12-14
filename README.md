@@ -1,6 +1,24 @@
 # 电影复刻执行端
 
-执行端主动连接公网管理服务，领取首制、返修及出片工单。配置页运行在本机回环地址。任务归属、人工审核和已交付版本由管理服务保存。
+执行端支持本地批量生产和管理服务两种工作方式。配置页运行在本机回环地址。本地批量直接生成交付包，无需建模 Token。服务节点领取首制、返修及出片工单，沿用管理服务的审批和交付协议。
+
+## Windows 无人值守批量制作
+
+1. 配置 Blender 5.2、已登录的 Codex CLI 和[动作模型目录](docs/motion.md)。安装包带推理库，两个 ONNX 权重按许可自备。项目不上传模型或自动下载权重。制作和审片会将工单参考画面和动作数据提供给所选 Codex 网关。
+2. 在本机工作台选择视频或输入目录、交付目录和性能预设。Windows 制作统一使用 `gpt-6.3-astra`、`xhigh`，网关路由前缀可自定义。生产角色为白模制作员和独立审核员，见 [roles.json](film_worker/roles.json)。双角色审核默认关闭，关闭时白模制作员自检后定稿。开启时，独立审核员可要求至多两次自动返修。校验失败会留档，不会暂停队列等待点击。
+3. 完成后，每单目录含 `delivery.zip`、`receipt.json` 和 `files`。原片、两路带同期声的视频、可编辑工程、技术报告、姿态轨迹和问题帧随包交付。每个 L3 角色用 1 根根骨和 10 根身体骨驱动。交付前重新打开工程，逐帧比对原场景对象变换，并分别试转骨骼。该校验仅证明绑定没有改变已制作的动画，不能证明被遮挡的动作与实拍完全相同。
+
+已激活源码虚拟环境时可从 PowerShell 直接启动。命令行与工作台共享指定的数据目录及配置。
+
+```powershell
+python -X utf8 -m film_worker --data 'D:\Film Worker\数据' batch 'D:\待制作' --output 'D:\交付' --models 'D:\Film Worker\models' --retries 1
+```
+
+输入目录只取第一层视频。重新提交同批次会校验交付包摘要、索引和全部文件，完整结果自动复用。损坏的交付目录保留原样，重新出片时可指定新目录。`batch/latest.json` 记录批次状态，退出码 0 表示全部成功或已复用，1 表示有未交付工单。原始数据和中间结果保存在本机数据目录，请按容量安排归档。
+
+Windows 本机批量使用只读图像输入和结构化镜头表，执行端负责编译和渲染，不依赖模型在远程终端中启动 PowerShell。自动模式按实际试渲选择 OptiX、CUDA、HIP、oneAPI 或 CPU。多工单按卡分配 Blender 槽位。单 NVIDIA 卡优先尝试 NVENC，编码失败或时码、尺寸、码率未通过时保留渲染帧并使用 libx264 重新编码。
+
+服务节点的普通工单通过技术校验后自动提交。管理服务的 `human_required`、手动 OSS 交付及审批清单仍按原协议处理。冻结工程保持原 SHA-256，Codex 出片的可编辑骨架另存为 `model_3d/rigged.blend`。
 
 ## 安装和连接
 
@@ -34,7 +52,7 @@
 
 ## Git 更新
 
-默认从 `https://github.com/zgw494294-blip/film-worker.git` 检查签名的 `stable` 标签。安装包内置可信发布公钥。已有节点可在面板的“Git 更新”检查、手动更新或回退。
+默认从 `https://github.com/zhaojin-0427/film-worker.git` 检查签名的 `stable` 标签。安装包内置可信发布公钥。已有节点可在面板的“Git 更新”检查、手动更新或回退。原默认仓库地址在读取时迁移，其他自定义镜像保持不变。
 
 管理者先执行 `python scripts/release_manifest.py <版本> <递增序号>`，将生成的 `release.json` 随发布代码提交，再用受信任的 SSH 发布私钥签署 annotated tag。升级节点只读取所配置仓库的该标签。签名公钥以 Git `allowed_signers` 格式提供给节点，例如 `publisher ssh-ed25519 AAAA…`。Windows 节点需要 Git 和 OpenSSH 的 `ssh-keygen`。在面板填仓库、标签和公钥文件，开启自动检查，或按“检查并更新”。[Git 签名校验](https://git-scm.com/docs/git-verify-tag) · [可信发布者文件格式](https://git-scm.com/docs/git-config#Documentation/git-config.txt-gpgsshallowedSignersFile)
 

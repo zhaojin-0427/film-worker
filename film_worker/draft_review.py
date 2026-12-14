@@ -33,7 +33,7 @@ def current(stage):
     return recorded == {"version": REVIEW_VERSION, "scene": intake.digest(scene), "movie": intake.digest(movie)}
 
 
-def generate(stage, source, blender, threads, backend="cpu", *, progress=None, timeline_path=None):
+def generate(stage, source, blender, threads, backend="cpu", *, progress=None, timeline_path=None, device_id=None):
     if current(stage):
         return stage / MOVIE
     scene = stage / "scene.blend"
@@ -60,6 +60,8 @@ def generate(stage, source, blender, threads, backend="cpu", *, progress=None, t
         render = [*command, str(BASE / "render_frames.py"), "--", str(frames), backend,
                   str(width), str(height), str(threads), "--draft",
                   "--cache-dir", str(stage.parent / ".gpu-cache")]
+        if device_id:
+            render += ["--device-id", device_id]
         if progress is None:
             subprocess.run(render, check=True)
         else:
@@ -101,6 +103,7 @@ if __name__ == "__main__":
     parser.add_argument("blender")
     parser.add_argument("threads", type=int)
     parser.add_argument("--backend", default="cpu", choices=("cpu", "metal", "cuda", "optix", "hip", "oneapi"))
+    parser.add_argument("--device-id")
     parser.add_argument("--ffmpeg")
     parser.add_argument("--ffprobe")
     parser.add_argument("--report-progress", action="store_true")
@@ -112,4 +115,4 @@ if __name__ == "__main__":
     stage = args.stage.resolve()
     progress = Progress(stage.parent) if args.report_progress else None
     print(generate(stage, args.source.resolve(), args.blender, args.threads, args.backend, progress=progress,
-                   timeline_path=args.timeline))
+                   timeline_path=args.timeline, device_id=args.device_id))

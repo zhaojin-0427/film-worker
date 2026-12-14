@@ -11,9 +11,7 @@ from PIL import Image, JpegImagePlugin
 
 from film_worker import bundles, media, oss_delivery, production, visual_review
 from film_worker.protocol import OSS_OBJECTS, REJECTED_FRAMES_MODE, digest
-from film_worker.scheduler import Scheduler, WorkFailure
-from film_worker.settings import REVIEW_JPEG, atomic_json, object_hash, validate_config
-from film_worker.state import State
+from film_worker.settings import REVIEW_JPEG, object_hash, validate_config
 
 
 class ReviewTests(unittest.TestCase):
@@ -61,7 +59,7 @@ class ReviewTests(unittest.TestCase):
     def test_default_and_jpeg_zip_index_for_both_storage_modes(self):
         defaults = validate_config({})
         self.assertEqual(defaults["review_clarity"], "standard")
-        self.assertIs(defaults["dual_role_review"], True)
+        self.assertIs(defaults["dual_role_review"], False)
         for clarity, (_, sampling) in REVIEW_JPEG.items():
             for local in (False, True):
                 with self.subTest(clarity=clarity, local=local), tempfile.TemporaryDirectory() as folder:
@@ -282,7 +280,7 @@ class ReviewTests(unittest.TestCase):
             visual_review.conclusion('{"verdict":"pass","inspected":[1],"issues":[]}',
                                      count=3, required=[1, 2], available=[1, 2])
 
-    def test_exhausted_visual_repair_submits_full_package_for_human_review(self):
+    def test_exhausted_visual_repair_isolated_without_human_wait(self):
         issues = [{"start": 2, "end": 2, "issue": "头部朝向需要人工复核"}]
         for stage in ("preview", "review", "review_finish"):
             with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temp:
@@ -303,36 +301,10 @@ class ReviewTests(unittest.TestCase):
                       patch.object(worker, "render", side_effect=render), patch.object(visual_review, "VisualReview") as review):
                     review.return_value.poll.side_effect = rejection if stage == "review" else None
                     review.return_value.finish.side_effect = rejection if stage == "review_finish" else None
-                    result = worker.create_review(None)
+                    with self.assertRaisesRegex(visual_review.VisualReviewError, "返修达上限"):
+                        worker.create_review(None)
                 self.assertEqual(repair.call_count, visual_review.MAX_REPAIRS)
-                self.assertNotIn("automatic_review", result)
-                handoff = result["human_review"]
-                self.assertEqual((handoff["stage"], handoff["issues"]), ("preview" if stage == "preview" else "review", issues))
-                self.assertEqual(handoff["scene_sha256"], digest(scene))
-                with zipfile.ZipFile(result["outputs"]["review_bundle"]) as archive:
-                    self.assertEqual([name for name in archive.namelist() if name.startswith("pairs/")],
-                                     ["pairs/0001.jpg", "pairs/0002.jpg", "pairs/0003.jpg"])
-
-                scheduler = Scheduler.__new__(Scheduler)
-                scheduler.root, scheduler.state, scheduler.cfg = root, State(root), {"transfer_slots": 1}
-                assignment = dict(job_id="1", work_id="work_test", kind="prepare", lease={"attempt": 1},
-                                  input_manifest=worker.order, input_manifest_sha256="fixture")
-                scheduler.state.start(assignment)
-                atomic_json(directory / "review-settings.json", {"dual_role_review": True})
-                checkpoint = dict(result, attempt=1, outputs={})
-                for role, raw in result["outputs"].items():
-                    path = Path(raw)
-                    checkpoint["outputs"][role] = dict(name=str(path.relative_to(directory)), size=path.stat().st_size,
-                                                        sha256=digest(path))
-                transfer = Mock(stop=Event(), work="work_test")
-                transfer.upload.side_effect = lambda role, path, *_args, **_kwargs: {"role": role, "sha256": digest(path)}
-                payload = scheduler.upload_result(assignment, worker.profile, checkpoint, directory, transfer)
-                self.assertEqual({item["role"] for item in payload["outputs"]}, set(result["outputs"]))
-                transfer.upload.reset_mock()
-                handoff["issues"] = [{"start": 1, "end": 1, "issue": "不匹配的审核意见"}]
-                with self.assertRaisesRegex(WorkFailure, "制作报告缺少匹配"):
-                    scheduler.upload_result(assignment, worker.profile, checkpoint, directory, transfer)
-                transfer.upload.assert_not_called()
+                self.assertFalse((worker.output / "version.json").exists())
 
     def test_invalid_audit_evidence_remains_blocked_after_two_repairs(self):
         with tempfile.TemporaryDirectory() as temp:

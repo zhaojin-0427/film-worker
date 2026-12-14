@@ -8,13 +8,14 @@ import shlex
 import shutil
 import signal
 import threading
+import time
 import subprocess
 import sys
 import uuid
 from fractions import Fraction
 from pathlib import Path
 
-from . import blender_author, bundles, draft_review, media, model, model_recovery, quality, render_resume, shot_draft, visual_review
+from . import blender_author, bundles, draft_review, hardware, media, model, model_recovery, quality, render_resume, shot_draft, visual_review
 from .actor_guard import ACTOR_GEOMETRY
 from .engineering_checks import EngineeringValidationError
 from .progress import Progress
@@ -88,6 +89,12 @@ class Production:
         self.recovery_at_start = self.model_checkpoint()
         self.previous_attempts = render_resume.previous_attempts(directory, request)
 
+    def accept_evidence(self, evidence):
+        profile = model.production_profile(self.profile, "白模制作员")
+        model.verify_profile(profile, evidence)
+        self.env.update({field: evidence.get(field) for field in ("codex_model", "codex_provider", "reasoning_effort")},
+                        model_evidence="observed" if evidence.get("codex_model") else "unknown")
+
     def blender_command(self, *arguments):
         return [sys.executable, str(HERE / "blender_author.py"), self.tools["blender"], *arguments]
 
@@ -160,6 +167,10 @@ class Production:
         timeline = media.prepare_source(self.root, source, width)
         self.timeline = timeline
         self.count = len(timeline["pts"])
+        if "disk_reserve_gib" in self.request:
+            required = hardware.estimate_bytes(self.profile, self.order, timeline)
+            if shutil.disk_usage(self.root).free < required + self.request["disk_reserve_gib"] * hardware.GIB:
+                raise OSError(f"{self.count} 帧制作空间不足，需额外预留 {required / hardware.GIB:.1f} GiB")
         self.final_size = timeline["width"], timeline["height"]
         self.review_size = review_dimensions(timeline, self.profile)
         self.frames = self.root / "intake/frames"
@@ -298,7 +309,7 @@ class Production:
                   "meta": digest(meta) if meta.is_file() else ""}
         if saved and (all(saved.get(k) == v for k, v in hashes.items())
                       or (saved.get("input") == expected and "issues" in repair)):
-            self.env.update(saved["environment"])
+            self.accept_evidence(saved["environment"])
         else:
             recovery = self.recovery_at_start
             if self.previous and not recovery:
@@ -332,21 +343,15 @@ class Production:
                 atomic_json(repair_state, repair)
             repair_limit_reached = repair["round"] >= visual_review.MAX_REPAIRS
             try:
-                preview_issues = None
-                try:
-                    self.preview_review(scene, meta)
-                except visual_review.RevisionNeeded as exc:
-                    if not repair_limit_reached:
-                        raise
-                    preview_issues = exc.issues
-                return self.package_review(scene, meta, allow_human_review=repair_limit_reached, preview_issues=preview_issues)
+                self.preview_review(scene, meta)
+                return self.package_review(scene, meta)
             except visual_review.RevisionNeeded as exc:
                 if repair_limit_reached:
                     raise visual_review.VisualReviewError(f"双角色审核返修达上限：{exc}") from None
                 repair = dict(input=expected, round=repair["round"] + 1, issues=exc.issues)
                 atomic_json(repair_state, repair)
 
-    def package_review(self, scene, meta, *, allow_human_review=False, preview_issues=None):
+    def package_review(self, scene, meta):
         raw_meta = meta.read_text(encoding="utf-8")
         metadata = self.output / "meta.jsonl"
         with metadata.open("w", encoding="utf-8") as f:
@@ -394,39 +399,26 @@ class Production:
             return target
 
         approval = None
-        rejection = dict(stage="preview", issues=preview_issues) if preview_issues is not None else None
-        if self.dual_role and rejection is None:
+        if self.dual_role:
             required = visual_review.review_frames(meta, self.count, Fraction(self.timeline["fps"]), preview=False)
             review = visual_review.VisualReview(self, scene, required, preview=False)
             wanted = set(required)
 
-            def check_review(check):
-                nonlocal rejection
-                if rejection is not None:
-                    return None
-                try:
-                    return check()
-                except visual_review.RevisionNeeded as exc:
-                    if not allow_human_review:
-                        raise
-                    rejection = dict(stage="review", issues=exc.issues)
-
             def on_frames(folder):
-                check_review(review.poll)
+                review.poll()
                 while len(frames) < self.count and media.frame_path(folder, len(frames) + 1).is_file():
                     i = len(frames) + 1
                     target = save_pair(i, folder)
-                    if rejection is None and i in wanted:
+                    if i in wanted:
                         review.add(i, target)
-                        check_review(review.poll)
+                        review.poll()
                 self.progress("render_review_" + self.env["render_backend"], len(frames), self.count,
                               render_size=self.review_size)
 
             try:
                 self.render(scene, self.review_size, "review", on_frames=on_frames)
-                if rejection is None:
-                    self.progress("codex_auditor")
-                    approval = check_review(review.finish)
+                self.progress("codex_auditor")
+                approval = review.finish()
             finally:
                 review.close()
         else:
@@ -490,10 +482,8 @@ class Production:
         report = self.output / "production.json"
         records = self.stage / "制作记录.md"
         details = records.read_text(encoding="utf-8")[:30000] if records.is_file() else ""
-        handoff = (dict(rejection, verdict="needs_human_review", reason="repair_limit", scene_sha256=scene_sha)
-                   if rejection is not None else None)
         media.write_json(report, dict(kind=self.kind, frame_count=self.count, environment=self.env, notes=details,
-                                      **({"visual_review": approval or handoff} if approval or handoff else {})))
+                                      **({"visual_review": approval} if approval else {})))
         manifest = self.output / "version.json"
         media.write_json(manifest, dict(common, version=self.order["target_version"], frame_count=self.count,
                                         production_method="codex_trial", scene_bundle_sha256=digest(scene_bundle), review_bundle_sha256=digest(review_bundle),
@@ -511,8 +501,6 @@ class Production:
         result = dict(outputs={k: str(v) for k,v in outputs.items()}, environment=self.env)
         if approval:
             result["automatic_review"] = dict(approval, outputs_sha256={k: digest(v) for k, v in outputs.items()})
-        if handoff:
-            result["human_review"] = dict(handoff, outputs_sha256={k: digest(v) for k, v in outputs.items()})
         return result
 
     @staticmethod
@@ -528,13 +516,10 @@ class Production:
         return portable
 
     def author_and_validate(self, source, scene, meta, *, repair=None):
-        self.progress("waiting_for_codex")
-        resources = Path(self.request["resources"])
-        with slot(resources, "codex", self.request["model_slots"]):
-            if repair is None:
-                self.author(source)
-            else:
-                self.author(source, repair=repair)
+        if repair is None:
+            self.author(source)
+        else:
+            self.author(source, repair=repair)
         self.validate_scene(scene, meta)
 
     def validate_scene(self, scene, meta):
@@ -579,8 +564,8 @@ class Production:
 
         self.progress("preview_visual_review")
         try:
-            with slot(Path(self.request["resources"]), "blender", self.request["render_slots"]):
-                self.run_tool("preview-visual-review", args, on_frames=on_frames)
+            with slot(Path(self.request["resources"]), "blender", self.request["render_slots"]) as index:
+                self.run_tool("preview-visual-review", [*args, *hardware.device_args(self.request, index)], on_frames=on_frames)
             self.progress("preview_auditor")
             review.finish()
         finally:
@@ -593,7 +578,8 @@ class Production:
         receipt = directory / "conclusion.json"
         receipt.unlink(missing_ok=True)
         room = directory.parent
-        base = model.options(self.tools["codex"], self.profile, room, sandbox="read-only")
+        profile = model.production_profile(self.profile, "独立审核员")
+        base = model.options(self.tools["codex"], profile, room, sandbox="read-only")
 
         def command(session):
             output = ["-o", str(receipt)]
@@ -604,9 +590,9 @@ class Production:
                 self.root, name, self.request["assignment"].get("input_manifest_sha256"),
                 lease_owner=self.request.get("codex_lease_owner"), unattended=True, journal="auditor", context_hash=fingerprint,
             )
-            recovery.run(command, cwd=room, env=model.command_environment(os.environ), prompt=input_file,
+            observed = recovery.run(command, cwd=room, env=model.command_environment(os.environ), prompt=input_file,
                          resume_prompt=input_file, log_path=directory / "codex.log", cancelled=cancelled, deadline=deadline,
-                         initial_session=recovery.data["sessions"].get(name))
+                         initial_session=recovery.data["sessions"].get(name), profile=profile)
         return receipt.read_text(encoding="utf-8")
 
     def repair_visual(self, source, scene, meta, revision, context_hash):
@@ -626,13 +612,17 @@ class Production:
         session = next((saved.get("sessions", {}).get(name) for name in ("codex-visual-repair", "codex-repair", "codex-resume", "codex")
                         if saved.get("sessions", {}).get(name)), None)
         repair_receipt = self.root / "visual-repair-author.json"
-        with slot(Path(self.request["resources"]), "codex", self.request["model_slots"]):
-            if model_recovery.read_state(repair_receipt).get("context") != context_hash:
-                if not (saved.get("phase") == "codex-visual-repair" and saved.get("context_hash") == context_hash
-                        and saved.get("state") == "completed"):
-                    self.run_model(prompt, "codex-visual-repair", resume=session, context_hash=context_hash)
-                atomic_json(repair_receipt, {"context": context_hash})
-            self.complete_draft(source, self.author_prompt(source))
+        receipt = model_recovery.read_state(repair_receipt)
+        if receipt.get("context") != context_hash:
+            if not (saved.get("phase") == "codex-visual-repair" and saved.get("context_hash") == context_hash
+                    and saved.get("state") == "completed"):
+                self.run_model(prompt, "codex-visual-repair", resume=session, context_hash=context_hash)
+            else:
+                self.accept_evidence(saved.get("evidence", {}))
+            atomic_json(repair_receipt, {"context": context_hash, "evidence": self.env})
+        else:
+            self.accept_evidence(receipt.get("evidence", {}))
+        self.complete_draft(source, self.author_prompt(source))
         self.validate_scene(scene, meta)
 
     def draft_commands(self, source):
@@ -689,13 +679,20 @@ class Production:
 Blender 向量运算两侧使用 mathutils.Vector。来自 NumPy 的标量先转为 Python float，例如 fixed_eye + ray * float(d)。数组进入 Blender 时使用 Vector(tuple(float(x) for x in coords))。
 写 shot-plan.json、meta.jsonl 或检查报告之前，将 Vector、Euler 转成 [float(x) for x in value]，NumPy 数组用 .tolist()，NumPy 标量用 .item()，帧号和索引统一用 int()。调用 json.dump 或 json.dumps 时设置 allow_nan=False，让 NaN 和 Infinity 在写入前报错。
 先在 Blender 后台实际运行有数值转换的路径，包括接触求解的回退分支，检查 JSON 能重新读入且坐标和帧号类型正确。再编译和试渲受影响的代表帧。"""
-        return f"""原片 {source}。编号源帧 {self.frames}。本轮只写入 {self.stage}。
+        motion = self.root / "motion"
+        guidance = ""
+        if (motion / "report.json").is_file():
+            guidance = f"""先读动作报告 {motion / 'report.json'}，按源帧号读取 {motion / 'tracks.jsonl'} 和 evidence 中的异常帧。
+按跨帧身份和高置信关节标定镜头和骨骼。低置信、遮挡和运动突变段须与相邻源帧复核，使用固定骨长、支撑脚和 IK 约束，
+不可将道具当作人体或将缺失值当成坐标。制作记录中写明实际使用的轨迹、修正帧段和残留偏差。"""
+        return f"""你是白模制作员。独立完成，禁止委派子代理。原片 {source}。编号源帧 {self.frames}。本轮只写入 {self.stage}。
+{guidance}
 使用包内人体白模 {BODY_MODEL}，以及随本提示附带的制作规则、镜头表与固定配色。制作帧从 1 到 {self.count}，
 沿用原片显示时间，工程画幅 {self.final_size}。全片渲染、签名比对、送审和成片由执行端处理。
 Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b --disable-autoexec --python-exit-code 1。
 检查投影与预览也沿用此命令。Windows PowerShell 请直接使用上述带调用符 & 的命令。
 所有制作和试渲统一用 Cycles。禁止在补建脚本或工程中切换到 Eevee、Workbench。
-提交本轮 制作记录.md，写明切点、可见动作、核对过的帧段和需要人工判断的地方。
+提交本轮 制作记录.md，写明切点、可见动作、核对过的帧段和未能可靠确定的地方。文本均用 UTF-8 编码。
 本阶段保存工程输入和制作记录。随后执行端会编码全片对比，自检阶段由制作员完整复看，发现偏差则修正并复查新版本。
 禁止用源帧贴图、加入外部素材、重塑甲方人体或访问历史工单和用户目录。
 
@@ -723,10 +720,13 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             "接续刚才中断的本工单和当前制作阶段。检查上一步结果，继续未完成的工作。\n" + text,
             encoding="utf-8",
         )
-        overrides = dict(self.profile)
+        overrides = model.production_profile(self.profile, "白模制作员")
         if self.kind == "prepare" and not overrides.get("reasoning_effort"):
             overrides["reasoning_effort"] = "medium"
-        with blender_author.background_environment(self.tools["blender"]) as background:
+        self.progress("waiting_for_codex")
+        with (slot(Path(self.request["resources"]), "codex", self.request["model_slots"]),
+              blender_author.background_environment(self.tools["blender"]) as background):
+            self.progress({"codex": "codex_author"}.get(name, name.replace("-", "_")))
             env = model.command_environment(background)
             base = model.options(self.tools["codex"], overrides, self.stage, sandbox="workspace-write",
                                     job_root=self.root if os.name == "nt" else None,
@@ -742,13 +742,14 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             recovery = model_recovery.CodexRecovery(
                 self.root, name, self.request["assignment"].get("input_manifest_sha256"),
                 lease_owner=self.request.get("codex_lease_owner"),
-                unattended=self.dual_role,
+                unattended=True,
                 context_hash=context_hash,
             )
             actual = recovery.run(command, cwd=self.stage, env=env, prompt=prompt,
                                   resume_prompt=prompt if resume else resume_prompt,
-                                  log_path=self.root / (name + ".log"), initial_session=resume)
-        self.env.update(actual, model_evidence="observed" if all(actual.values()) else "unknown")
+                                  log_path=self.root / (name + ".log"), initial_session=resume,
+                                  deadline=time.monotonic() + 3600, profile=overrides)
+        self.accept_evidence(actual)
 
     def author(self, source, *, repair=None):
         if self.kind == "prepare" and not (self.stage / "draft-context.json").is_file():
@@ -756,20 +757,20 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
                 raise RuntimeError("发布包缺少基础模型.blend，请恢复完整的执行端")
             self.progress("prepare_draft")
             shot_draft.prepare(self.stage, source, self.root / "intake", self.timeline, BODY_MODEL)
+        if self.kind == "prepare" and self.request.get("motion_models"):
+            self.prepare_motion(source)
         prompt = self.author_prompt(source, repair)
         saved, self.recovery_at_start = self.recovery_at_start, {}
         phase = saved.get("phase")
         if phase == "codex-self-review":
             if saved.get("state") == "completed":
-                actual = saved.get("evidence", {})
-                self.env.update(actual, model_evidence="observed" if actual and all(actual.values()) else "unknown")
+                self.accept_evidence(saved.get("evidence", {}))
             self.complete_draft(source, prompt)
             return
         name = phase if phase == "codex-resume" and repair is None else ("codex-repair" if repair else "codex")
         resume_file = self.resume_request() if repair is None else None
         if phase == name and saved.get("state") == "completed":
-            actual = saved.get("evidence", {})
-            self.env.update(actual, model_evidence="observed" if actual and all(actual.values()) else "unknown")
+            self.accept_evidence(saved.get("evidence", {}))
         elif resume_file:
             resume_request = media.read_json(resume_file)
             session = str(uuid.UUID(resume_request["session_id"]))
@@ -788,6 +789,29 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             self.progress({"codex": "codex_author", "codex-repair": "codex_repair", "codex-resume": "codex_resume"}[name])
             self.run_model(prompt, name)
         self.complete_draft(source, prompt)
+
+    def prepare_motion(self, source):
+        folder = self.root / "motion"
+        cuts = media.read_json(self.stage / "draft-context.json")["candidates"]
+        stamp = self.root / "motion-ready.json"
+        inputs = dict(source=self.timeline["source_sha256"], cuts=cuts, models=self.request["motion_models"])
+        if stamp.is_file() and media.read_json(stamp) == inputs and all(
+                (folder / name).is_file() for name in ("report.json", "tracks.jsonl")) and (
+                media.read_json(folder / "report.json").get("tracks_sha256") == digest(folder / "tracks.jsonl")):
+            return
+        self.progress("motion_analysis", 0, self.count)
+        # Keep ONNX/OpenCV's native thread pools out of the persistent worker and its pipe watcher.
+        with (slot(Path(self.request["resources"]), "motion", 1), (self.root / "motion.log").open("ab") as log):
+            result = subprocess.run([sys.executable, "-m", "film_worker.motion_child", str(self.root), str(source)],
+                                    cwd=HERE.parent, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                    env=dict(os.environ, OPENBLAS_NUM_THREADS="1", PYTHONUTF8="1"),
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=120 + self.count * 2)
+        if result.returncode:
+            raise RuntimeError(f"动作分析进程退出码 {result.returncode}，详见 motion.log")
+        report = media.read_json(folder / "report.json")
+        if report.get("status") not in ("ok", "review") or report.get("frame_count") != self.count:
+            raise ValueError(f"动作分析未完成：{report.get('reason') or '源帧数量不符'}")
+        atomic_json(stamp, inputs)
 
     def resume_request(self):
         work = self.root.parent
@@ -822,13 +846,14 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
         )
         for round_number in range(3):
             self.progress("waiting_for_draft_blender")
-            with slot(resources, "blender", self.request["render_slots"]):
+            with slot(resources, "blender", self.request["render_slots"]) as index:
                 if self.kind == "prepare" and not shot_draft.current(self.stage):
                     self.progress("draft_compile")
                     self.run_tool("compile-draft", compile_cmd, engineering=True)
                 if not draft_review.current(self.stage):
                     self.progress("draft_review")
-                    self.run_tool("draft-review", [*review_cmd, "--report-progress"], engineering=True)
+                    self.run_tool("draft-review", [*review_cmd, "--report-progress",
+                                  *hardware.device_args(self.request, index)], engineering=True)
             stamp = media.read_json(self.stage / draft_review.STAMP)
             if not meta.is_file():
                 raise EngineeringValidationError("缺少自检工程的镜头信息 meta.jsonl")
@@ -849,14 +874,14 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
 
     def render(self, scene, target, purpose, *, on_frames=None):
         self.progress("waiting_for_blender")
-        with slot(Path(self.request["resources"]), "blender", self.request["render_slots"]):
-            return self.render_locked(scene, target, purpose, on_frames=on_frames)
+        with slot(Path(self.request["resources"]), "blender", self.request["render_slots"]) as index:
+            return self.render_locked(scene, target, purpose, on_frames=on_frames, index=index)
 
     def render_tag(self, scene_sha, target, backend):
         return dict(scene_sha256=scene_sha, dimensions=list(target), renderer=self.tools["blender"],
                     blender=self.env.get("compatibility", {}).get("blender"), count=self.count, backend=backend)
 
-    def render_locked(self, scene, target, purpose, *, on_frames=None):
+    def render_locked(self, scene, target, purpose, *, on_frames=None, index=0):
         backend = self.env["render_backend"]
         options = ["cpu"] if backend == "cpu" else [backend]
         scene_sha = digest(scene)
@@ -873,7 +898,7 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
                 print(f"跨尝试复用 {reused}/{self.count} 张已校验的 {purpose} PNG", flush=True)
             args = self.blender_command("-b", "--disable-autoexec", str(scene), "--python-exit-code", "1", "-P",
                     str(HERE / "render_frames.py"), "--", str(frames), option, *map(str,target),
-                    str(self.request["cpu_threads"]))
+                    str(self.request["cpu_threads"]), *hardware.device_args(self.request, index))
             stage = f"render_{purpose}_{option}"
             completed = sum(media.frame_path(frames, n).is_file() for n in range(1, self.count + 1))
             self.progress(stage, completed, self.count, render_size=target)
@@ -922,47 +947,19 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             (delivery / folder).mkdir(parents=True, exist_ok=True)
         original = delivery / "target" / source.name
         shutil.copyfile(source, original)
+        # The service validates the original frozen file byte-for-byte.
         shutil.copyfile(self.scene_file, delivery / "model_3d/scene.blend")
+        if quality.policy(self.profile) != "human_required":
+            self.export_scene(self.scene_file, delivery, name="rigged.blend")
         shutil.copyfile(self.sources["shot_metadata"], delivery / "meta/scene.jsonl")
         white_path, compare_path = delivery / "white_model/white.mp4", delivery / "comparison/comparison.mp4"
         compare_size = output_size[0], output_size[1]*2
-        for name, video, extent, read in (
-                ("white", white_path, output_size, render_white),
-                ("comparison", compare_path, compare_size, lambda n: media.comparison(self.frames, render_white(n), n))):
-            self.progress("encode_" + name)
-            silent = self.root / f"{name}-silent.mp4"
-            silent.unlink(missing_ok=True)
-            video.unlink(missing_ok=True)
-            media.encode_images(silent, self.timeline, extent, read)
-            media.add_audio(silent, video, self.timeline, source)
-            media.validate_encoded(video, self.timeline, extent)
+        self.encode_pair(source, output_size, render_white, white_path, compare_path)
         self.progress("verify_technical")
         quality.media_report(delivery / "meta/video-technical.jsonl", self.order.get("sample_id", self.order["job_id"]),
                              [("source_video", original), ("white_video", white_path), ("comparison_video", compare_path)],
                              formal=quality.policy(self.profile) == "human_required")
-        approval = None
-        if self.dual_role and quality.policy(self.profile) != "human_required":
-            self.progress("codex_auditor")
-            required = visual_review.review_frames(self.sources["shot_metadata"], self.count,
-                                                   Fraction(self.timeline["fps"]), preview=False)
-            review = visual_review.VisualReview(
-                self, self.scene_file, required, preview=False,
-                additional="当前审核已编码的成片，工程已经过服务端批准。如发现明显异常，返回 revise 并给出帧段。",
-            )
-            wanted = set(required)
-            try:
-                with media.av.open(str(compare_path)) as container:
-                    for number, frame in enumerate(container.decode(video=0), 1):
-                        if number in wanted:
-                            target = review.directory / f"encoded-{number:05d}.jpg"
-                            frame.to_image().save(target, quality=94, subsampling=0, optimize=True)
-                            review.add(number, target)
-                            review.poll()
-                        if number >= required[-1]:
-                            break
-                approval = review.finish()
-            finally:
-                review.close()
+        approval = self.audit_delivery(self.scene_file, self.sources["shot_metadata"], compare_path)
         index = dict(schema_version=1, job_id=self.order["job_id"], version=self.order["target_version"],
                      version_manifest_sha256=digest(self.sources["version_manifest"]),
                      approval_manifest_sha256=digest(self.sources["approval_manifest"]),
@@ -986,6 +983,49 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             result["automatic_review"] = dict(approval, outputs_sha256={k: digest(Path(v)) for k, v in outputs.items()})
         return result
 
+    def export_scene(self, scene, delivery, *, name="scene.blend"):
+        self.progress("bind_rig")
+        output = delivery / "model_3d" / name
+        report = delivery / "meta/rig.json"
+        with slot(Path(self.request["resources"]), "blender", self.request["render_slots"]):
+            self.run_tool("bind-rig", self.blender_command("-b", "--disable-autoexec", str(scene),
+                          "--python-exit-code", "1", "-P", str(HERE / "rig_delivery.py"),
+                          "--", str(output), str(report)))
+        result = media.read_json(report)
+        if (not output.is_file() or result.get("verified") is not True or result.get("frames") != self.count
+                or (result.get("armatures") and result.get("bones_per_actor") != 11)):
+            raise ValueError("交付工程的骨骼驱动未通过全片验证")
+
+    def encode_pair(self, source, size, read, white, comparison):
+        self.progress("encode_pair")
+        devices = self.request.get("hardware", {}).get("devices", [])
+        use_gpu = self.env["render_backend"] in {"cuda", "optix"} and len(devices) == 1
+        with slot(Path(self.request["resources"]), "encode", 1):
+            return media.encode_pair(self.root, source, self.timeline, size, read, white, comparison, gpu=use_gpu,
+                                     threads=self.request["cpu_threads"], progress=self.progress)
+
+    def audit_delivery(self, scene, meta, comparison):
+        if not self.dual_role or quality.policy(self.profile) == "human_required":
+            return None
+        self.progress("codex_auditor")
+        required = visual_review.review_frames(meta, self.count, Fraction(self.timeline["fps"]), preview=False)
+        review = visual_review.VisualReview(self, scene, required, preview=False,
+                                            additional="当前审核已编码的成片。如发现明显异常，返回 revise 并给出帧段。")
+        wanted = set(required)
+        try:
+            with media.av.open(str(comparison)) as container:
+                for number, frame in enumerate(container.decode(video=0), 1):
+                    if number in wanted:
+                        target = review.directory / f"encoded-{number:05d}.jpg"
+                        frame.to_image().save(target, quality=94, subsampling=0, optimize=True)
+                        review.add(number, target)
+                        review.poll()
+                    if number >= required[-1]:
+                        break
+            return review.finish()
+        finally:
+            review.close()
+
 
 def run_child(root):
     if os.read(sys.stdin.fileno(), 1) != b"1":
@@ -1003,10 +1043,15 @@ def run_child(root):
     for tool in ("ffmpeg", "ffprobe"):
         os.environ["FILM_WORKER_" + tool.upper()] = request["tools"][tool]
     try:
-        result = Production(root, request).run()
+        if request.get("local_batch"):
+            from .batch import LocalProduction
+            result = LocalProduction(root, request).run()
+        else:
+            result = Production(root, request).run()
+            result["verified_sha256"] = {role: digest(Path(path)) for role, path in result["outputs"].items()}
     except model_recovery.RecoveryTimeout as exc:
         print(str(exc), file=sys.stderr)
-        atomic_json(root / "error.json", {"code": "model_unavailable", "message": str(exc)})
+        atomic_json(root / "error.json", {"code": "model_unavailable", "message": str(exc), "retryable": False})
         return 1
     except visual_review.VisualReviewError as exc:
         print(str(exc), file=sys.stderr)
@@ -1019,7 +1064,8 @@ def run_child(root):
     except Exception as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         atomic_json(root / "error.json", {"code": "input_invalid" if isinstance(exc, ValueError) else "render_failed",
-                                         "message": type(exc).__name__})
+                                         "message": f"{type(exc).__name__}: {exc}"[:1024],
+                                         "retryable": not isinstance(exc, ValueError)})
         return 1
     atomic_json(root / "result.json", result)
     return 0

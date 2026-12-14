@@ -9,4 +9,7 @@ dependencies = [
     "Pillow==13.0.0",
     "rfc8785>=0.1.4,<0.2",
     "pywin32>=308; sys_platform == 'win32'",
+    "numpy==2.2.6; sys_platform == 'win32'",
+    "opencv-python-headless==4.12.0.88; sys_platform == 'win32'",
+    "onnxruntime==1.23.2; sys_platform == 'win32'",
 ]

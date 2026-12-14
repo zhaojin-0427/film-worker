@@ -4,32 +4,95 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#ffffff">
-  <title>电影复刻执行端</title>
+  <title>电影复刻 · 制作工作台</title>
   <link rel="stylesheet" href="/panel.css">
   <script defer src="/panel.js"></script>
 </head>
 <body>
+<!-- Lucide v1.8.0, ISC License
+Copyright (c) 2026 Lucide Icons and Contributors
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE. -->
+<svg aria-hidden="true" class="symbols" width="0" height="0" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="folder-open" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></symbol>
+  <symbol id="clapperboard" viewBox="0 0 24 24"><path d="m12.296 3.464 3.02 3.956M20.2 6 3 11l-.9-2.4c-.3-1.1.3-2.2 1.3-2.5l13.5-4c1.1-.3 2.2.3 2.5 1.3zM3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zm3.18-5.724 3.1 3.899"/></symbol>
+  <symbol id="settings" viewBox="0 0 24 24"><path d="M14 17H5M19 7h-9"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></symbol>
+</svg>
 <aside class="sidebar">
   <a class="brand" href="#workbench">
-    <span class="brand-mark" aria-hidden="true"></span>
-    <span>电影复刻<small>执行端</small></span>
+    <svg class="brand-mark" aria-hidden="true"><use href="#clapperboard"/></svg>
+    <span>电影复刻<small>制作工作台</small></span>
   </a>
   <nav aria-label="工作台导航">
-    <a href="#workbench" aria-current="location"><span class="nav-icon icon-work" aria-hidden="true"></span>制作工单</a>
-    <a href="#history-panel"><span class="nav-icon icon-history" aria-hidden="true"></span>近期记录</a>
-    <a href="#review-settings"><span class="nav-icon icon-review" aria-hidden="true"></span>审片设置</a>
+    <a href="#workbench" aria-current="location"><svg aria-hidden="true"><use href="#clapperboard"/></svg>本地批量</a>
+    <a href="#service-panel"><span class="nav-icon icon-work" aria-hidden="true"></span>服务工单</a>
+    <a href="#performance-settings"><svg aria-hidden="true"><use href="#settings"/></svg>性能设置</a>
+    <a href="#review-settings"><span class="nav-icon icon-review" aria-hidden="true"></span>自动审核</a>
     <a href="#node-settings"><span class="nav-icon icon-node" aria-hidden="true"></span>节点配置</a>
   </nav>
   <div class="sidebar-footer">
+    <a id="local-status" href="#workbench"></a>
     <span id="connection" role="status">读取中</span>
     <p id="address"></p>
   </div>
 </aside>
 
-<main id="workbench">
+<main>
+  <section id="workbench" class="workspace" aria-labelledby="batch-title">
+    <header class="page-header">
+      <div><h1 id="batch-title">本地批量制作</h1><p id="batch-mode"></p></div>
+      <div class="actions">
+        <button type="button" id="batch-retry" hidden>重试未交付</button>
+        <button type="submit" class="primary" id="batch-start" form="batch-form" disabled>开始制作</button>
+        <button type="button" id="batch-cancel" hidden>取消批次</button>
+      </div>
+    </header>
+    <p class="attention" id="batch-feedback" role="status"></p>
+    <form id="batch-form">
+      <fieldset id="batch-fields" disabled>
+        <div class="sources">
+          <div class="field-label">
+            <label for="batch-inputs">视频或素材目录</label>
+            <div class="actions">
+              <button type="button" data-choose="videos" data-target="batch-inputs" hidden>添加视频</button>
+              <button type="button" data-choose="folder" data-target="batch-inputs" hidden>添加目录</button>
+            </div>
+          </div>
+          <textarea id="batch-inputs" rows="4" spellcheck="false" placeholder="每行一个完整路径" required></textarea>
+        </div>
+        <div class="paths">
+          <label for="batch-output">交付目录</label>
+          <div class="path-input">
+            <input id="batch-output" spellcheck="false">
+            <button type="button" data-choose="folder" data-target="batch-output" title="选择交付目录" aria-label="选择交付目录" hidden><svg aria-hidden="true"><use href="#folder-open"/></svg></button>
+          </div>
+          <label for="motion-models">动作模型目录</label>
+          <div class="path-input">
+            <input id="motion-models" name="motion_models" form="form" spellcheck="false" placeholder="动作分析模型所在目录">
+            <button type="button" data-choose="folder" data-target="motion-models" title="选择动作模型目录" aria-label="选择动作模型目录" hidden><svg aria-hidden="true"><use href="#folder-open"/></svg></button>
+          </div>
+        </div>
+      </fieldset>
+    </form>
+    <section class="surface" aria-labelledby="batch-list-title">
+      <div class="section-heading"><h2 id="batch-list-title">制作队列</h2><span id="batch-count" class="queue-status" role="status"></span></div>
+      <progress class="job-meter" id="batch-meter" aria-label="批次处理进度" hidden></progress>
+      <ul id="batch-jobs"></ul>
+    </section>
+  </section>
+
+  <section id="service-panel" class="workspace" aria-labelledby="service-title" hidden>
   <header class="page-header">
     <div>
-      <h1>制作工单</h1>
+      <h1 id="service-title">服务工单</h1>
       <p id="capacity">正在读取节点状态</p>
     </div>
     <div class="node-controls">
@@ -41,40 +104,73 @@
     </div>
   </header>
 
-  <dl class="overview" aria-label="节点概况">
-    <div><dt>运行槽位</dt><dd id="slot-status">—</dd></div>
-    <div><dt>可用磁盘</dt><dd id="disk-status">—</dd></div>
-    <div><dt>Blender</dt><dd id="blender-status">—</dd></div>
-  </dl>
+  <p class="attention" id="service-feedback"></p>
 
   <section class="surface queue-panel" aria-labelledby="active-title">
     <div class="section-heading"><h2 id="active-title">正在运行</h2><span id="queue-status" class="queue-status"></span></div>
     <ul id="jobs"></ul>
-    <div id="local-review" hidden></div>
   </section>
 
   <section class="surface history-panel" id="history-panel" aria-labelledby="history-title">
     <div class="section-heading"><h2 id="history-title">近期记录</h2></div>
     <ul id="history"></ul>
   </section>
+  </section>
+
+  <section class="resource-plan" aria-labelledby="hardware-title">
+    <div class="section-heading">
+      <h2 id="hardware-title">本机资源</h2>
+      <button type="button" data-control="probe" disabled>检测本机工具</button>
+    </div>
+    <dl class="overview">
+      <div><dt>运行槽位</dt><dd id="slot-status">—</dd></div>
+      <div><dt>可用磁盘</dt><dd id="disk-status">—</dd></div>
+      <div><dt>渲染设备</dt><dd id="backend-status">—</dd></div>
+      <div><dt>Blender</dt><dd id="blender-status">—</dd></div>
+    </dl>
+    <p id="hardware-detail"></p>
+    <p id="hardware-notes"></p>
+  </section>
 
   <form id="form">
+    <section class="surface settings-panel" id="performance-settings" aria-labelledby="performance-title">
+      <div class="section-heading"><h2 id="performance-title">性能设置</h2><button type="submit" class="primary">保存配置</button></div>
+      <fieldset>
+        <div class="grid">
+          <label>性能预设<select name="performance_preset"><option value="balanced">均衡</option><option value="performance">高性能</option><option value="batch">批量吞吐</option><option value="manual">手动上限</option></select></label>
+          <label>渲染后端<select name="render_backend"><option value="auto">自动选择</option><option value="cpu">CPU</option><option value="metal">Metal</option><option value="cuda">CUDA</option><option value="optix">OptiX</option><option value="hip">HIP</option><option value="oneapi">oneAPI</option></select></label>
+          <label>预留磁盘 GiB<input name="disk_reserve_gib" type="number" min="1" max="128" required></label>
+          <label>输出宽度 px<input name="final_width" type="number" min="2" max="3840" required></label>
+        </div>
+      </fieldset>
+      <fieldset id="manual-limits" hidden>
+        <legend>并发上限</legend>
+        <div class="grid">
+          <label>总工单<input name="slots" type="number" min="1" max="128" required></label>
+          <label>模型进程<input name="model_slots" type="number" min="1" max="128" required></label>
+          <label>Blender 进程<input name="render_slots" type="number" min="1" max="128" required></label>
+          <label>传输并发<input name="transfer_slots" type="number" min="1" max="128" required></label>
+          <label>单次渲染线程<input name="cpu_threads" type="number" min="1" max="128" required></label>
+        </div>
+      </fieldset>
+      <p class="settings-hint" id="preset-info"></p>
+    </section>
     <section class="surface settings-panel" id="review-settings" aria-labelledby="review-title">
-      <div class="section-heading"><h2 id="review-title">审片设置</h2><button type="submit" class="primary">保存配置</button></div>
+      <div class="section-heading"><h2 id="review-title">自动审核</h2><button type="submit" class="primary">保存配置</button></div>
       <div class="settings-grid">
         <label>审片清晰度
           <select name="review_clarity"><option value="fine">精细</option><option value="standard" selected>标准</option><option value="economy">省流</option></select>
         </label>
         <label class="switch-card">
-          <span>双角色自动送审<small>独立审核通过后自动上传。关闭后在本机确认。</small></span>
-          <input type="checkbox" role="switch" name="dual_role_review" checked>
+          <span>启用独立审核员<small>白模制作员自检后，增加独立审核与自动返修。</small></span>
+          <input type="checkbox" role="switch" name="dual_role_review">
         </label>
       </div>
-      <p class="settings-hint">审片设置从下一条领到的工单生效。</p>
+      <p class="settings-hint">保存后从下一批次或下一条服务工单生效。</p>
     </section>
 
     <section class="surface settings-panel" id="node-settings" aria-labelledby="node-title">
-      <div class="section-heading"><h2 id="node-title">节点配置</h2><button type="button" data-control="probe">检测本机工具</button></div>
+      <div class="section-heading"><h2 id="node-title">节点配置</h2><button type="submit" class="primary">保存配置</button></div>
       <fieldset>
         <legend>连接</legend>
         <div class="grid">
@@ -93,26 +189,13 @@
         <p id="oss-key-status" class="settings-hint"></p>
       </fieldset>
       <fieldset>
-        <legend>模型</legend>
+        <legend>制作模型</legend>
         <div class="grid">
           <label>服务商<input name="codex_provider" placeholder="使用本机默认设置"></label>
           <label>模型<input name="codex_model" placeholder="使用本机默认设置"></label>
           <label>推理强度<input name="reasoning_effort" placeholder="使用本机默认设置"></label>
         </div>
-        <div class="actions field-actions"><button id="test-model" type="button">测试已保存模型</button></div>
-      </fieldset>
-      <fieldset>
-        <legend>并发和渲染</legend>
-        <div class="grid">
-          <label>总工单<input name="slots" type="number" min="1" max="128" required></label>
-          <label>Codex 进程<input name="model_slots" type="number" min="1" max="128" required></label>
-          <label>Blender 进程<input name="render_slots" type="number" min="1" max="128" required></label>
-          <label>传输并发<input name="transfer_slots" type="number" min="1" max="128" required></label>
-          <label>单次渲染线程<input name="cpu_threads" type="number" min="1" max="128" required></label>
-          <label>预留磁盘 GiB<input name="disk_reserve_gib" type="number" min="1" max="128" required></label>
-          <label>设备<select name="render_backend"><option>auto</option><option>cpu</option><option>metal</option><option>cuda</option><option>optix</option><option>hip</option><option>oneapi</option></select></label>
-          <label>首制输出宽度<input name="final_width" type="number" min="2" max="3840" required></label>
-        </div>
+        <div class="actions field-actions"><button id="test-model" type="button" disabled>测试已保存模型</button><p id="production-roles"></p></div>
       </fieldset>
       <details>
         <summary>工具路径</summary>

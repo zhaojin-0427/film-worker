@@ -1,0 +1,243 @@
+"""Unattended local production. No remote leases or approval manifests are created."""
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+from . import bundles, hardware, media, model, model_recovery, quality, settings
+from .artifact_staging import staging_directory
+from .processes import ProcessTree
+from .production import Production, VIDEO_SUFFIXES, dimensions
+from .protocol import digest
+from .settings import atomic_json, object_hash
+from .state import slot
+
+
+class LocalProduction(Production):
+    """Share authoring, self-checks, visual repair and resumable rendering with server work."""
+
+    def run_model(self, text, name, *, resume=None, context_hash=None):
+        if os.name != "nt":
+            return super().run_model(text, name, resume=resume, context_hash=context_hash)
+        from .visual_plan import author
+        extra = ""
+        if name == "codex-repair":
+            extra = text.partition("工程核验")[2][:700]
+        elif name == "codex-visual-repair":
+            extra = text.partition("独立审核结论如下")[2]
+        elif name == "codex-self-review":
+            extra = text.split("以下是本工单")[0]
+        return author(self, name, extra)
+
+    def package_review(self, scene, meta):
+        source = self.sources["source_video"]
+        if digest(source) != self.timeline["source_sha256"]:
+            raise ValueError("制作途中原片已更改，停止交付")
+        size = self.final_size
+        frames = self.render(scene, size, "final")
+        source = self.root / ("source" + source.suffix.lower())
+        with staging_directory(self.root, prefix="local-") as stage:
+            for name in ("target", "white_model", "comparison", "model_3d", "meta"):
+                (stage / name).mkdir()
+            original = stage / "target" / source.name
+            white = stage / "white_model/white.mp4"
+            comparison = stage / "comparison/comparison.mp4"
+            shutil.copyfile(source, original)
+            read = lambda n: media.rgb(media.frame_path(frames, n))
+            codec = self.encode_pair(original, size, read, white, comparison)
+            self.progress("verify_technical")
+            quality.media_report(stage / "meta/video-technical.jsonl", self.order["job_id"],
+                                 [("source_video", original), ("white_video", white), ("comparison_video", comparison)],
+                                 formal=False)
+            approved = self.audit_delivery(scene, meta, comparison)
+            self.export_scene(scene, stage)
+            shutil.copyfile(meta, stage / "meta/scene.jsonl")
+            shutil.copyfile(self.root / "intake/timeline.json", stage / "meta/timeline.json")
+            shutil.copyfile(self.stage / "制作记录.md", stage / "meta/制作记录.md")
+            if (self.root / "motion").is_dir():
+                shutil.copytree(self.root / "motion", stage / "meta/motion")
+            report = dict(schema_version=1, type="local_batch", job_id=self.order["job_id"],
+                          source_sha256=self.timeline["source_sha256"], frame_count=self.count,
+                          final_size=dimensions(size), environment=self.env, encoder=codec,
+                          production_method="codex_trial", dual_role_review=self.dual_role,
+                          automatic_review=approved)
+            self.progress("package_delivery")
+            archive = self.output / "delivery.zip"
+            bundles.build(stage, report, archive)
+            return dict(report=report, sha256=digest(archive))
+
+
+def discover(inputs):
+    files = []
+    for item in inputs:
+        if item.is_dir():
+            files.extend(p for p in sorted(item.iterdir()) if p.is_file() and p.suffix.lower() in VIDEO_SUFFIXES.values())
+        else:
+            files.append(item)
+    return list(dict.fromkeys(p.resolve() for p in files))
+
+
+def job_request(source, root, config, tools, plan, versions):
+    kind = next((mime for mime, suffix in VIDEO_SUFFIXES.items() if suffix == source.suffix.lower()), None)
+    if not kind or not source.is_file():
+        raise ValueError(f"不支持或找不到视频 {source.name}")
+    sha = digest(source)
+    profile = settings.production_settings(config, versions, {})
+    review = {field: config[field] for field in settings.REVIEW_FIELDS}
+    models = config.get("motion_models") or os.getenv("FILM_WORKER_MOTION_MODELS")
+    if not models:
+        raise ValueError("请指定动作模型目录（--models），本地批量制作需要姿态分析")
+    key = object_hash([sha, profile, review, plan["backend"], models, "local-11-v1"])
+    order = dict(kind="prepare", job_id=key, target_version=1, artifacts=[dict(
+        role="source_video", media_type=kind, sha256=sha, size_bytes=source.stat().st_size)])
+    return dict(local_batch=True, assignment=dict(input_manifest=order, input_manifest_sha256=object_hash(order)),
+                production=profile, tools=tools, review_settings=review, hardware=plan,
+                paths={"source_video": str(source)}, environment=settings.environment(config, versions, profile),
+                motion_models=str(Path(models).resolve()), resources=str(root / "resources"),
+                disk_reserve_gib=config["disk_reserve_gib"], **plan["limits"])
+
+
+def execute(directory, request, cancelled):
+    atomic_json(directory / "request.json", request)
+    for filename in ("error.json", "result.json"):
+        (directory / filename).unlink(missing_ok=True)
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    for name in ("FILM_WORKER_TOKEN", "OSS_ACCESS_KEY_ID", "OSS_ACCESS_KEY_SECRET",
+                 "ALIBABA_CLOUD_ACCESS_KEY_ID", "ALIBABA_CLOUD_ACCESS_KEY_SECRET"):
+        env.pop(name, None)
+    with (directory / "worker.log").open("ab") as log:
+        process = ProcessTree([sys.executable, "-m", "film_worker", "child", str(directory)],
+                              cwd=settings.ROOT, env=env, log=log)
+        deadline = time.monotonic() + 24 * 3600
+        try:
+            while process.child.poll() is None:
+                if cancelled.wait(.5):
+                    raise InterruptedError("已停止批量制作，保留断点")
+                if time.monotonic() > deadline:
+                    raise TimeoutError("工单超过 24 小时未完成")
+        finally:
+            process.close(wait_for_children=True)
+    if process.child.returncode:
+        error = directory / "error.json"
+        issue = media.read_json(error) if error.is_file() else {"message": "制作进程中断，详见 worker.log"}
+        raise (RuntimeError if issue.get("retryable", True) else ValueError)(issue["message"])
+    return media.read_json(directory / "result.json")
+
+
+def deliver(directory, dest, result):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with staging_directory(dest.parent, prefix=".delivery-") as staging:
+        temp = staging / "ready"
+        temp.mkdir()
+        archive = temp / "delivery.zip"
+        shutil.copyfile(directory / "out/delivery.zip", archive)
+        if digest(archive) != result["sha256"]:
+            raise ValueError("交付包摘要不一致")
+        bundles.extract(archive, temp / "files", indexed=True)
+        atomic_json(temp / "receipt.json", result)
+        key = media.read_json(directory / "request.json")["assignment"]["input_manifest"]["job_id"]
+        completed(temp, key)
+        # Publish a complete directory in one same-volume rename.
+        temp.replace(dest)
+
+
+def completed(path, key):
+    if not path.exists():
+        return False
+    receipt = media.read_json(path / "receipt.json")
+    index_path = path / "files/index.json"
+    with zipfile.ZipFile(path / "delivery.zip") as archive:
+        original = archive.read("index.json")
+    index = json.loads(original)
+    required = {"model_3d/scene.blend", "white_model/white.mp4", "comparison/comparison.mp4", "meta/rig.json",
+                "meta/video-technical.jsonl", "meta/motion/report.json"}
+    if (receipt["report"]["job_id"] != key or index["job_id"] != key or index_path.read_bytes() != original
+            or digest(path / "delivery.zip") != receipt["sha256"]
+            or not required.issubset(row["path"] for row in index["files"])
+            or any(digest(path / "files" / bundles.safe_path(row["path"])) != row["sha256"] for row in index["files"])):
+        raise ValueError(f"已有交付内容发生变化，保留原文件 {path}")
+    return True
+
+
+def run_batch(root, config, inputs, output, retries=1, *, cancelled=None, notify=None):
+    root = root.resolve()
+    output = output.resolve()
+    cancelled = cancelled or threading.Event()
+    sources = discover(inputs)
+    if not sources:
+        raise ValueError("输入目录中没有支持的视频")
+    tools = settings.resolve_tools(config)
+    versions = settings.inspect_tools(tools)
+    cfg, plan = hardware.configure(config, tools, root)
+    cfg.update({k: v for k, v in model.production_profile(cfg, "白模制作员").items() if k in settings.MODEL_FIELDS})
+    batch = root / "batch"
+    batch.mkdir(parents=True, exist_ok=True)
+    rows = [{"source": str(p), "state": "queued"} for p in sources]
+    lock = threading.Lock()
+
+    def change(row, **updates):
+        with lock:
+            row.update(updates)
+            summary = dict(hardware=plan, items=rows, output=str(output), versions=versions,
+                           dual_role_review=cfg["dual_role_review"])
+            try:
+                atomic_json(batch / "latest.json", summary)
+                if notify:
+                    notify(summary)
+                else:
+                    print(json.dumps(row, ensure_ascii=False), flush=True)
+            except Exception:
+                logging.exception("批量任务状态发布失败，继续处理其他工单")
+
+    def process(source, row):
+        start = time.monotonic()
+        try:
+            if cancelled.is_set():
+                return change(row, state="cancelled")
+            request = job_request(source, root, cfg, tools, plan, versions)
+            key = request["assignment"]["input_manifest"]["job_id"]
+            directory = batch / key[:20]
+            target = output / f"{source.stem[:48]}-{key[:12]}"
+            with slot(directory, "local", 1, cancelled):
+                if completed(target, key):
+                    return change(row, state="reused", output=str(target))
+                # A new batch gets a fresh bounded retry budget, never reset it inside this run.
+                for folder in (model_recovery.location(directory), model_recovery.location(directory) / "auditor"):
+                    checkpoint = folder / "state.json"
+                    if model_recovery.read_state(checkpoint).get("state") == "timed_out":
+                        checkpoint.replace(folder / "last-timeout.json")
+                for attempt in range(1, retries + 2):
+                    if cancelled.is_set():
+                        return change(row, state="cancelled")
+                    change(row, state="running", directory=str(directory), attempt=attempt)
+                    try:
+                        if shutil.disk_usage(root).free < plan["disk_estimate_bytes"] + cfg["disk_reserve_gib"] * hardware.GIB:
+                            raise OSError("剩余磁盘空间低于本单预计用量和预留空间")
+                        result = execute(directory, request, cancelled)
+                        deliver(directory, target, result)
+                    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                        if attempt > retries or cancelled.is_set():
+                            raise
+                        change(row, state="retry", last_error=str(exc))
+                        cancelled.wait(2 ** attempt)
+                    else:
+                        return change(row, state="done", output=str(target), seconds=round(time.monotonic() - start, 2))
+        except Exception as exc:
+            change(row, state="cancelled" if cancelled.is_set() else "failed", error=str(exc)[:1024])
+
+    with ThreadPoolExecutor(max_workers=cfg["slots"]) as pool:
+        futures = [pool.submit(process, source, row) for source, row in zip(sources, rows)]
+        try:
+            for future in as_completed(futures):
+                future.result()
+        except BaseException:
+            cancelled.set()
+            raise
+    return int(any(row["state"] not in {"done", "reused"} for row in rows))

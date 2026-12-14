@@ -1,0 +1,20 @@
+{
+  "model": "gpt-6.3-astra",
+  "production": {
+    "白模制作员": "xhigh",
+    "独立审核员": "xhigh"
+  },
+  "development": {
+    "主工程师": "ultra",
+    "动作算法工程师": "ultra",
+    "系统架构工程师": "ultra",
+    "独立代码审查员": "ultra",
+    "Windows 性能工程师": "ultra",
+    "视频质量与算法验收专家": "ultra",
+    "交互设计工程师": "xhigh",
+    "测试工程师": "xhigh",
+    "稳定性与故障测试工程师": "xhigh",
+    "Windows 部署工程师": "xhigh",
+    "Git 与发布工程师": "xhigh"
+  }
+}

@@ -47,11 +47,14 @@ def previous_attempts(directory, request):
                     or prior["lease"]["attempt"] != number or prior["lease"]["worker_id"] != device
                     or old["tools"]["blender"] != request["tools"]["blender"]
                     or old["cpu_threads"] != request["cpu_threads"]
+                    or old.get("motion_models") != request.get("motion_models")
+                    or old.get("review_settings") != request.get("review_settings")
                     or prior_env["render_backend"] != current_env["render_backend"]
                     or any(prior_env["compatibility"].get(k) != current_env["compatibility"].get(k)
                            for k in ("blender", "decoder_id"))
                     or any(prior_profile.get(k) != profile.get(k) for k in
-                           ("final_width", "review_landscape_limit", "review_portrait_limit", "production_policy"))):
+                           ("final_width", "review_landscape_limit", "review_portrait_limit", "production_policy",
+                            "codex_model", "codex_provider", "reasoning_effort"))):
                 continue
             compatible.append(folder)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):

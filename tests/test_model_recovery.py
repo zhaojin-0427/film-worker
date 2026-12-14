@@ -72,7 +72,7 @@ class ModelRecoveryTests(unittest.TestCase):
     def test_operator_request_is_scoped_to_the_current_wait(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            monitor = model_recovery.CodexRecovery(root, "codex-self-review", "fixture")
+            monitor = model_recovery.CodexRecovery(root, "codex-self-review", "fixture", unattended=False)
             monitor.publish("waiting", session_id=SESSION, reason="auth", wait_id="current")
             pending = model_recovery.location(root) / "retry.json"
             atomic_json(pending, {"wait_id": "obsolete"})
@@ -117,7 +117,7 @@ class ModelRecoveryTests(unittest.TestCase):
             root = Path(folder)
             scene = root / "scene.blend"
             scene.write_bytes(b"existing scene")
-            monitor = model_recovery.CodexRecovery(root, "codex", "fixture")
+            monitor = model_recovery.CodexRecovery(root, "codex", "fixture", unattended=False)
             monitor.publish("waiting", session_id=SESSION, reason="timeout", wait_id="late",
                             manual_deadline=time.time() - 1)
             atomic_json(monitor.folder / "retry.json", {"wait_id": "late"})
@@ -125,6 +125,59 @@ class ModelRecoveryTests(unittest.TestCase):
                 monitor.wait_for_user("timeout")
             self.assertEqual(scene.read_bytes(), b"existing scene")
             self.assertEqual(model_recovery.checkpoint(root)["state"], "timed_out")
+
+    def test_unattended_does_not_wait_for_auth_or_a_previous_manual_request(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            monitor = model_recovery.CodexRecovery(root, "codex", "fixture")
+            monitor.publish("waiting", session_id=SESSION, reason="auth", wait_id="old")
+            atomic_json(monitor.folder / "retry.json", {"wait_id": "old"})
+            with patch.object(model_recovery.time, "sleep") as sleeper:
+                for _ in range(2):
+                    recovered = model_recovery.CodexRecovery(root, "codex", "fixture")
+                    with self.assertRaisesRegex(model_recovery.RecoveryTimeout, "鉴权失败"):
+                        recovered.run(lambda _: self.fail("unavailable model was launched"), cwd=root,
+                                      env={}, prompt=None, resume_prompt=None, log_path=root / "codex.log")
+                sleeper.assert_not_called()
+            self.assertEqual(model_recovery.checkpoint(root)["state"], "timed_out")
+            self.assertIsNone(model_recovery.checkpoint(root)["wait_id"])
+
+    def test_network_failures_before_session_exhaust_one_persistent_budget(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            prompt = root / "prompt.txt"
+            prompt.touch()
+            invocations = []
+
+            def command(session):
+                invocations.append(session)
+                return [sys.executable, "-c", "print('ERROR: unexpected status 429'); raise SystemExit(1)"]
+
+            with patch.multiple(model_recovery, POLL_SECONDS=0.01, BACKOFF=(0.01, 0.01)):
+                for _ in range(2):
+                    monitor = model_recovery.CodexRecovery(root, "codex", "fixture")
+                    with self.assertRaisesRegex(model_recovery.RecoveryTimeout, "限流"):
+                        monitor.run(command, cwd=root, env=os.environ.copy(), prompt=prompt,
+                                    resume_prompt=prompt, log_path=root / "codex.log")
+            self.assertEqual(invocations, [None, None, None])
+            self.assertEqual(model_recovery.checkpoint(root)["used"], 2)
+            self.assertEqual(model_recovery.checkpoint(root)["state"], "timed_out")
+
+    def test_deadline_covers_silent_cli_and_retry_delay(self):
+        for delayed in (True, False):
+            with self.subTest(delayed=delayed), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                prompt = root / "prompt.txt"
+                prompt.touch()
+                monitor = model_recovery.CodexRecovery(root, "codex", "fixture")
+                if delayed:
+                    monitor.publish("backoff", used=1, reason="connection", retry_at=time.time() + 60)
+                with patch.multiple(model_recovery, MAX_PHASE_SECONDS=.15, POLL_SECONDS=.01):
+                    with self.assertRaisesRegex(model_recovery.RecoveryTimeout, "超过等待时限"):
+                        monitor.run(lambda _: [sys.executable, "-c", "import time; time.sleep(30)"],
+                                    cwd=root, env=os.environ.copy(), prompt=prompt, resume_prompt=prompt,
+                                    log_path=root / "codex.log")
+                self.assertEqual(model_recovery.checkpoint(root)["state"], "timed_out")
 
     def test_resume_requires_a_fresh_matching_lease_confirmation(self):
         with tempfile.TemporaryDirectory() as folder:

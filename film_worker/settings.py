@@ -15,12 +15,14 @@ import av
 import PIL
 import rfc8785
 
+from . import hardware
 from .protocol import opaque
 
 
 ROOT = Path(__file__).resolve().parent.parent
 KINDS = ["prepare", "revise", "finalize"]
-UPDATE_REMOTE = "https://github.com/zgw494294-blip/film-worker.git"
+UPDATE_REMOTE = "https://github.com/zhaojin-0427/film-worker.git"
+LEGACY_REMOTE = "https://github.com/zgw494294-blip/film-worker.git"
 MODEL_FIELDS = ("codex_model", "codex_provider", "reasoning_effort")
 REVIEW_JPEG = {"fine": (94, 0), "standard": (85, 2), "economy": (78, 2)}
 REVIEW_FIELDS = ("review_clarity", "dual_role_review")
@@ -29,6 +31,7 @@ DEFAULTS = {
     "server": "",
     "node_key": "",
     "display_name": platform.node(),
+    "performance_preset": "balanced",
     "slots": 1,
     "model_slots": 1,
     "render_slots": 1,
@@ -37,7 +40,8 @@ DEFAULTS = {
     "disk_reserve_gib": 8,
     "final_width": 1920,
     "review_clarity": "standard",
-    "dual_role_review": True,
+    "dual_role_review": False,
+    "motion_models": "",
     "codex": "",
     "blender": "",
     "ffmpeg": "",
@@ -102,11 +106,13 @@ def bundled_release():
 
 
 def load(path):
-    settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    settings = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
     bootstrap, manifest = bundled_release() or (ROOT, {})
     signers = bootstrap / "release.allowed_signers"
     if not settings.get("update_remote"):
         settings["update_remote"] = manifest.get("update_remote") or UPDATE_REMOTE
+    if settings["update_remote"] in (LEGACY_REMOTE, LEGACY_REMOTE.removesuffix(".git")):
+        settings["update_remote"] = UPDATE_REMOTE
     if not settings.get("update_signers") and signers.is_file():
         settings["update_signers"] = str(signers)
     return validate_config(settings)
@@ -119,7 +125,11 @@ def validate_config(settings):
               **{k: v for k,v in settings.items() if k in DEFAULTS}}
     if "final_width" in model and "final_width" not in settings:
         config["final_width"] = model["final_width"]
-    for field in ("slots", "model_slots", "render_slots", "transfer_slots", "cpu_threads", "disk_reserve_gib"):
+    if "performance_preset" not in settings and any(config[k] != DEFAULTS[k] for k in hardware.LIMIT_FIELDS):
+        config["performance_preset"] = "manual"
+    if config["performance_preset"] not in hardware.PRESETS:
+        raise ValueError("未知性能预设")
+    for field in (*hardware.LIMIT_FIELDS, "disk_reserve_gib"):
         if type(config[field]) is not int or not 1 <= config[field] <= 128:
             raise ValueError(f"{field} 须为 1–128 的整数")
     if type(config["final_width"]) is not int or not 2 <= config["final_width"] <= 3840:
@@ -127,13 +137,13 @@ def validate_config(settings):
     if not isinstance(config["review_clarity"], str) or config["review_clarity"] not in REVIEW_JPEG:
         raise ValueError("未知审片清晰度")
     if type(config["dual_role_review"]) is not bool:
-        raise ValueError("双角色自动送审设置无效")
+        raise ValueError("双角色审核设置无效")
     interval = config["update_interval_minutes"]
     if type(interval) is not int or not 1 <= interval <= 1440 or type(config["auto_update"]) is not bool:
         raise ValueError("更新周期须为 1–1440 分钟")
     for field in ("server", "node_key", "display_name", "codex", "blender", "ffmpeg", "ffprobe",
                   "update_remote", "update_tag", "update_signers", "update_window_start", "update_window_end",
-                  *MODEL_FIELDS):
+                  "motion_models", *MODEL_FIELDS):
         if not isinstance(config[field], str) or "\0" in config[field]:
             raise ValueError(f"{field} 格式错误")
     start,end = config["update_window_start"],config["update_window_end"]
@@ -142,7 +152,7 @@ def validate_config(settings):
         raise ValueError("自动更新时段需填写不同的开始、结束时间（HH:MM）")
     if any(config[k] and not re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", config[k]) for k in MODEL_FIELDS):
         raise ValueError("Codex 模型、服务商或推理强度格式错误")
-    if config["render_backend"] not in {"auto", "cpu", "metal", "cuda", "optix", "hip", "oneapi"}:
+    if config["render_backend"] not in hardware.BACKENDS:
         raise ValueError("未知 Blender 计算后端")
     return config
 
@@ -192,7 +202,8 @@ def resolve_tools(config):
             npm_candidates.extend([vendor/"bin/codex.exe",vendor/"codex/codex.exe"])
     windows = {
         "codex": [os.getenv("CODEX_CLI_PATH"), *npm_candidates],
-        "blender": sorted((program_files / "Blender Foundation").glob("Blender */blender.exe"), reverse=True),
+        "blender": sorted((program_files / "Blender Foundation").glob("Blender */blender.exe"),
+                          key=lambda file: tuple(map(int, re.findall(r"\d+", file.parent.name))), reverse=True),
     }
     sites = windows if os.name == "nt" else mac
     tools = {}
@@ -245,31 +256,7 @@ def local_build():
 
 
 def probe_render_backend(blender, backend):
-    if backend in {"auto", "cpu"}:
-        return
-    device_type = backend.upper()
-    script = (
-        "import bpy; "
-        "preferences=bpy.context.preferences.addons['cycles'].preferences; "
-        "preferences.get_devices(); "
-        f"devices=list(preferences.get_devices_for_type({device_type!r}) or []); "
-        f"gpu=[device.name for device in devices if device.type == {device_type!r}]; "
-        "print('FILM_WORKER_GPU=' + '|'.join(gpu)); "
-        "raise SystemExit(0 if gpu else 17)"
-    )
-    try:
-        result = subprocess.run(
-            [blender, "-b", "--factory-startup", "--python-expr", script, "--python-exit-code", "1"],
-            capture_output=True, text=True, errors="replace", timeout=45,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except subprocess.SubprocessError as exc:
-        raise ValueError(f"Blender {device_type} GPU 探测失败") from exc
-    output = result.stdout + result.stderr
-    match = re.search(r"FILM_WORKER_GPU=([^\r\n]*)", output)
-    if result.returncode or not match or not match.group(1).strip():
-        detail = match.group(1).strip() if match else "未返回设备名称"
-        raise ValueError(f"Blender 未找到可用的 {device_type} GPU（{detail}）")
+    return hardware.probe(blender, backend)
 
 
 def inspect_tools(tools, render_backend="cpu"):
@@ -290,11 +277,12 @@ def inspect_tools(tools, render_backend="cpu"):
 def environment(config, versions, profile=None, evidence="configured", actual_backend=None):
     mac = platform.system() == "Darwin"
     operating_system = "macOS " + platform.mac_ver()[0] if mac else "Windows " + platform.version()
-    backend = config["render_backend"]
+    backend = actual_backend or config["render_backend"]
     if backend == "auto":
-        backend = "metal" if mac and platform.machine() == "arm64" else "cpu"
+        backend = "cpu"
+    gpu = "CPU" if backend == "cpu" else config.get("gpu", backend.upper())
     source = {**(profile or {}), **{k: config[k] for k in MODEL_FIELDS if config.get(k)}} if evidence != "unknown" else {}
-    return dict(os=operating_system, arch=platform.machine().lower(), gpu="auto", render_backend=actual_backend or backend,
+    return dict(os=operating_system, arch=platform.machine().lower(), gpu=gpu, render_backend=backend,
                 compatibility=dict(versions), model_evidence=evidence if all(source.get(k) for k in MODEL_FIELDS) else "unknown",
                 **{field: source.get(field) or None for field in MODEL_FIELDS})
 

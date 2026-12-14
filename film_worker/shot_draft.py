@@ -46,7 +46,7 @@ def prepare(stage, source, intake, timeline, model):
     from PIL import Image, ImageDraw, ImageOps
 
     count = len(timeline["pts"])
-    starts, note = detect(source, json.loads((intake / "probe.json").read_text()), count, intake / "frames")
+    starts, note = detect(source, json.loads((intake / "probe.json").read_text(encoding="utf-8-sig")), count, intake / "frames")
     if 2 in starts:
         with Image.open(intake / "frames/0001.png") as im:
             if im.convert("L").getextrema()[1] <= 16:

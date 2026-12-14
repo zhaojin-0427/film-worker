@@ -143,12 +143,25 @@ class VisualReview:
             state["review_token"] = self.review_token
         model_recovery.write_state(self.queue, state)
         self.report()
-        if self.future is None:
+        direct_images = os.name == "nt" and self.worker.request.get("local_batch")
+        if self.future is None and (complete or not direct_images):
             self.executor = ThreadPoolExecutor(max_workers=1)
             self.future = self.executor.submit(self.inspect)
 
     def inspect(self):
         worker = self.worker
+        if os.name == "nt" and worker.request.get("local_batch"):
+            from .visual_plan import invoke
+            text = f"""你是独立审核员，只根据所附的全部对比图判断，不调用工具，不委派。
+每格上面是原片，下面是白模，底部是源帧号。{self.additional}
+{quality.L3_RULES}
+{quality.REVIEW_CHECKLIST}
+逐张检查。返回 JSON 对象，字段 verdict 为 pass 或 revise，inspected 为已核实帧号整数数组，
+issues 为问题数组，每项有 start、end（源帧整数）、source、difference、fix（各 160 字以内）。
+通过时必须检查清单 {self.ready} 中的所有帧，issues 为空，review_token 为 {self.review_token}。"""
+            result = invoke(worker, "preview-auditor" if self.preview else "final-auditor", text,
+                            [self.directory / sheet for sheet in self.sheets], "独立审核员")
+            return json.dumps(result, ensure_ascii=False)
         prompt = f"""你是独立电影复刻审核员。本轮证据目录 {self.directory}，只查看此目录中 frames.json 当前列出的图。
 图片每格上方为原片，下方为 Blender 复刻，底部标明源帧号。用看图工具实际打开所有已生成的图，
 随着渲染推进重新读取 frames.json。 如果暂时没有新图，等待数秒再读文件，直到 complete 为 true。

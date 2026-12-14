@@ -13,7 +13,8 @@ def main():
     parser.add_argument("version")
     parser.add_argument("sequence", type=int)
     parser.add_argument("--target", action="append", choices=TARGETS)
-    parser.add_argument("--update-remote", help="新安装使用的 Git 更新仓库")
+    parser.add_argument("--update-remote", default="https://github.com/zhaojin-0427/film-worker.git",
+                        help="新安装使用的 Git 更新仓库")
     args = parser.parse_args()
     if args.sequence < 1:
         parser.error("发布序号须为正整数")

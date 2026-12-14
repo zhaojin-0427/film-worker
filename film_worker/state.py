@@ -160,7 +160,7 @@ def slot(root, name, count, stop=None):
                     raise
                 continue
             try:
-                yield
+                yield i
             finally:
                 lock.__exit__(None, None, None)
             return

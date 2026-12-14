@@ -18,6 +18,7 @@ LOCAL_REVIEW_MODE = "node_local_v1"
 REVIEW_UPLOAD_HEADER = "X-Film-Worker-Review-Upload"
 REJECTED_FRAMES_MODE = "rejected_frames_v1"
 MAX_REVIEW_FRAMES = 2400
+TRANSFER_BACKOFF = (1, 2, 4, 8)
 OSS_OBJECTS = "objects_v1"
 OSS_REGION = re.compile(r"cn-[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 OSS_BUCKET = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\Z")
@@ -182,19 +183,19 @@ class Transfer:
         self.cache.mkdir(parents=True, exist_ok=True)
 
     def retry(self, action):
-        delay = 1
-        while not self.stop.is_set():
+        for delay in (*TRANSFER_BACKOFF, None):
+            if self.stop.is_set():
+                raise Interrupted
             try:
                 return action()
             except ProtocolError as exc:
-                if not exc.retryable or exc.status in {401, 403, 409, 422}:
+                if delay is None or not exc.retryable or exc.status in {401, 403, 409, 422}:
                     raise
                 self.stop.wait(max(delay, min(exc.retry_after or 0, 60)))
-                delay = min(delay * 2, 15)
             except (socket.timeout, ConnectionError, http.client.IncompleteRead):
+                if delay is None:
+                    raise ProtocolError(0, "network_unavailable", True) from None
                 self.stop.wait(delay)
-                delay = min(delay * 2, 15)
-        raise Interrupted
 
     def json(self, method, path, body=None, action=None, extra=None):
         headers = {**self.headers, **(extra or {})}

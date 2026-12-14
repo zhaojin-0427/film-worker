@@ -9,6 +9,20 @@ from .production import BODY_MODEL, SKILL
 from .state import State
 
 
+def check_motion_runtime():
+    try:
+        import cv2
+        import numpy as np
+        import onnxruntime as ort
+    except (ImportError, OSError) as exc:
+        raise ValueError(f"无法加载动作分析运行库，请检查安装包和 Windows 运行环境 ({exc})") from exc
+    if "CPUExecutionProvider" not in ort.get_available_providers():
+        raise ValueError("ONNX Runtime 缺少 CPU 推理支持")
+    sample = np.zeros((2, 2, 3), dtype=np.uint8)
+    if cv2.resize(sample, (1, 1)).shape != (1, 1, 3):
+        raise ValueError("OpenCV 与 NumPy 图像处理自检失败")
+
+
 def check(root):
     import alibabacloud_oss_v2
 
@@ -29,6 +43,7 @@ def check(root):
         import win32cred
         import win32job
         assert win32cred.CRED_TYPE_GENERIC and win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        check_motion_runtime()
     with tempfile.TemporaryDirectory(prefix="film-worker-check-") as tmp:
         store = State(Path(tmp))
         store.set("selftest", True)

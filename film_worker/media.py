@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
 
@@ -156,7 +157,8 @@ def compare_version(stage, source_dir, timeline, progress, previous=None, size=N
     return signatures
 
 
-def encode_images(path, timeline, size, get_image, *, preview=False):
+@contextmanager
+def image_writer(path, timeline, size, *, preview=False, codec="libx264", threads=3):
     base = Fraction(timeline["time_base"])
     pts = timeline["pts"]
     durations = dict(zip(pts, [b-a for a, b in zip(pts, pts[1:] + [timeline["end"]])]))
@@ -164,16 +166,19 @@ def encode_images(path, timeline, size, get_image, *, preview=False):
     if preview:
         options["movflags"] = "+faststart"
     with av.open(str(path), "w", options=options) as output:
-        stream = output.add_stream("libx264", rate=Fraction(timeline["fps"]).limit_denominator(65535))
+        stream = output.add_stream(codec, rate=Fraction(timeline["fps"]).limit_denominator(65535))
         stream.width, stream.height = size
         stream.pix_fmt = "yuv420p"
         stream.time_base = stream.codec_context.time_base = base
         stream.codec_context.max_b_frames = 0
-        stream.codec_context.thread_count = 3
+        stream.codec_context.thread_count = threads
         stream.codec_context.colorspace = stream.codec_context.color_primaries = stream.codec_context.color_trc = 1
         stream.codec_context.color_range = 1
         settings = {"preset": "veryfast", "tune": "zerolatency"}
-        if preview:
+        if codec == "h264_nvenc":
+            stream.bit_rate = 30_000_000
+            settings = {"preset": "p4", "rc": "cbr", "zerolatency": "1", "bf": "0", "bufsize": "30000000"}
+        elif preview:
             settings["crf"] = "18"
         else:
             stream.bit_rate = 30_000_000
@@ -187,15 +192,54 @@ def encode_images(path, timeline, size, get_image, *, preview=False):
                 packet.duration = int(durations[tick] * base / packet.time_base)
                 output.mux(packet)
 
-        for number, tick in enumerate(pts, 1):
-            image = get_image(number)
+        def write(number, image):
             if image.size != size:
                 raise ValueError(f"第 {number} 帧的原始尺寸 {image.size} 与编码画幅 {size} 不符")
             frame = convert.reformat(av.VideoFrame.from_image(image), format="yuv420p",
                                      dst_colorspace="ITU709", src_color_range="JPEG", dst_color_range="MPEG")
-            frame.time_base, frame.pts = base, tick
+            frame.time_base, frame.pts = base, pts[number - 1]
             mux(stream.encode(frame))
+        yield write
         mux(stream.encode(None))
+
+
+def encode_images(path, timeline, size, get_image, *, preview=False):
+    with image_writer(path, timeline, size, preview=preview) as write:
+        for number in range(1, len(timeline["pts"]) + 1):
+            write(number, get_image(number))
+
+
+def encode_pair(root, source, timeline, size, read_white, white_path, comparison_path, *, gpu, threads, progress):
+    """Decode white PNGs once. On encoder or validation failure, reuse the rendered frames."""
+    pair_size = size[0], size[1] * 2
+    streams = ((root / "white-silent.mp4", white_path, size),
+               (root / "comparison-silent.mp4", comparison_path, pair_size))
+    options = ["libx264"]
+    if gpu and "h264_nvenc" in av.codecs_available and max(pair_size) <= 4096:
+        options.insert(0, "h264_nvenc")
+    for codec in options:
+        for silent, path, _ in streams:
+            silent.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
+        try:
+            count = len(timeline["pts"])
+            per_stream = max(1, threads // 2)
+            with (image_writer(streams[0][0], timeline, size, codec=codec, threads=per_stream) as white,
+                  image_writer(streams[1][0], timeline, pair_size, codec=codec, threads=per_stream) as pair):
+                for n in range(1, count + 1):
+                    image = read_white(n)
+                    white(n, image)
+                    pair(n, comparison(root / "intake/frames", image, n))
+                    if n % 10 == 0 or n == count:
+                        progress("encode_pair", n, count)
+            for silent, path, extent in streams:
+                add_audio(silent, path, timeline, source)
+                validate_encoded(path, timeline, extent)
+            return codec
+        except (av.error.FFmpegError, ValueError, KeyError) as exc:
+            if codec == "libx264":
+                raise
+            print(f"NVENC 编码或技术核验未通过，使用 CPU 重新编码：{exc}", flush=True)
 
 
 def add_audio(silent, destination, timeline, source):
