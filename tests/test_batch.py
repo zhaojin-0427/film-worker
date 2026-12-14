@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from film_worker import batch, bundles, media, model_recovery, settings
 from film_worker.protocol import digest
+from film_worker.rig_checks import SNAPSHOT
 from film_worker.settings import atomic_json
 
 
@@ -41,19 +42,29 @@ class BatchTests(unittest.TestCase):
         code = int(bool(error))
         return Mock(child=Mock(returncode=code, poll=Mock(return_value=code)))
 
-    def package(self, directory, request, *, omit=None, job_id=None):
+    def package(self, directory, request, *, omit=None, job_id=None, bad_rig=False):
         order = request["assignment"]["input_manifest"]
         source = Path(request["paths"]["source_video"])
-        report = dict(type="local_batch", job_id=job_id or order["job_id"], source_sha256=digest(source),
+        report = dict(schema_version=2, type="local_batch", frame_count=4,
+                      job_id=job_id or order["job_id"], source_sha256=digest(source),
                       dual_role_review=request["review_settings"]["dual_role_review"])
         stage = directory / "fixture"
         for name in ("model_3d/scene.blend", "white_model/white.mp4", "comparison/comparison.mp4",
-                     "meta/rig.json", "meta/video-technical.jsonl", "meta/motion/report.json",
+                     "meta/video-technical.jsonl", "meta/motion/report.json",
                      "meta/制作记录.md", "meta/scene.jsonl", "meta/timeline.json", "target/source.mp4"):
             if name != omit:
                 path = stage / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(source.read_bytes() if name.startswith("target/") else name.encode())
+            else:
+                (stage / name).unlink(missing_ok=True)
+        atomic_json(stage / "meta/rig.json", dict(verified=True, armatures=0, actors=[], frames=4,
+                    bones_per_actor=11, bones_checked=0, objects_checked=0, max_matrix_error=0, tolerance=0.0001))
+        atomic_json(stage / "meta/timeline.json", dict(pts=[0, 1, 2, 3], source_sha256=report["source_sha256"]))
+        if omit != SNAPSHOT:
+            atomic_json(stage / SNAPSHOT, dict(schema_version=2, geometry={"missing": []} if bad_rig else {}))
+        else:
+            (stage / SNAPSHOT).unlink(missing_ok=True)
         archive = directory / "out/delivery.zip"
         archive.parent.mkdir(exist_ok=True)
         bundles.build(stage, report, archive)
@@ -139,7 +150,7 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(media.read_json(path.with_name("last-timeout.json"))["state"], "timed_out")
 
     def test_incomplete_or_foreign_package_is_never_published(self):
-        for defect in (dict(omit="meta/motion/report.json"), dict(job_id="f" * 64)):
+        for defect in (dict(omit="meta/motion/report.json"), dict(job_id="f" * 64), dict(omit=SNAPSHOT), dict(bad_rig=True)):
             with self.subTest(defect=defect):
                 self.respond = lambda directory, request: self.package(directory, request, **defect)
                 row, = self.run_jobs(expected=1)

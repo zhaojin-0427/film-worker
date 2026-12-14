@@ -165,6 +165,8 @@ def bundle(args):
         for filename in ("服务端同机审片接入.md", "服务端返修增量接入.md", "motion.md"):
             handoff = Path("docs") / filename
             shutil.copy2(ROOT / handoff, project / handoff)
+        (project / "scripts").mkdir()
+        shutil.copy2(ROOT / "scripts/verify_delivery.py", project / "scripts/verify_delivery.py")
         for name in ("release.json", "release.allowed_signers"):
             if (ROOT / name).is_file():
                 shutil.copy2(ROOT / name, project / name)

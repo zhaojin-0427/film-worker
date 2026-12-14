@@ -42,6 +42,9 @@ def verify(path, *, simulate=False):
         python = Path(out.stdout.strip().splitlines()[-1])
         marker = next((data/"runtime").glob("*/installed.txt"))
         verify_media_tools(marker.parent / "tools", root,env)
+        # Exercise the shipped verifier outside the source checkout, including its shared rig checks.
+        subprocess.run([str(python), "-I", str(project / "scripts/verify_delivery.py"), "--help"],
+                       cwd=root, env=env, capture_output=True, check=True, timeout=20)
         since = marker.stat().st_mtime_ns
         out = subprocess.run([*setup,"--install-only"],cwd=project,env=env,
                              capture_output=True,encoding="utf-8",check=True,timeout=15)
@@ -77,6 +80,9 @@ def verify(path, *, simulate=False):
                        FILM_TEST_FFPROBE=str(tools/("ffprobe"+suffix)))
             subprocess.run([str(python),"-m","unittest","discover","-s",str(tests),
                             "-p","test_media_simulation.py","-v"],cwd=project,env=env,check=True,timeout=300)
+            subprocess.run([str(python), "-m", "unittest", "-v", "test_batch", "test_rig_checks",
+                            "test_verify_delivery", "test_rig_delivery"], cwd=project,
+                           env=dict(env, PYTHONPATH=str(tests), FILM_WORKER_TEST_MEDIA="1"), check=True, timeout=300)
 
 
 def verify_media_tools(tools, temp, env):

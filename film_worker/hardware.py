@@ -126,7 +126,7 @@ def probe(blender, requested="auto"):
     return "cpu", [], notes
 
 
-def estimate_bytes(config, order=None, timeline=None):
+def estimate_bytes(config, order=None, timeline=None, *, local_batch=False):
     """Working space excluding the operator's free-space reserve, refined at intake."""
     order, timeline = order or {}, timeline or {}
     width = timeline.get("width") or (order.get("profile") or {}).get("final_width") or config.get("final_width", 1920)
@@ -137,7 +137,7 @@ def estimate_bytes(config, order=None, timeline=None):
     count = len(timeline.get("pts", [])) or timeline.get("frame_count") or 120
     source_pixels = display[0] * display[1]
     review_pixels = min(width * height, 1920 * 1080)
-    final = order.get("kind") == "finalize" or not order
+    final = local_batch or order.get("kind") == "finalize" or not order
     render_pixels = width * height if final and order.get("export_quality") != "1080p" else review_pixels
     # RGB source, rendered PNGs, staging copies, paired JPEGs and packaging.
     frame_bytes = 3 * source_pixels + 4 * render_pixels + 6 * review_pixels

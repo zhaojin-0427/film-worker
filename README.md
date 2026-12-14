@@ -18,6 +18,10 @@ python -X utf8 -m film_worker --data 'D:\Film Worker\数据' batch 'D:\待制作
 
 Windows 本机批量使用只读图像输入和结构化镜头表，执行端负责编译和渲染，不依赖模型在远程终端中启动 PowerShell。自动模式按实际试渲选择 OptiX、CUDA、HIP、oneAPI 或 CPU。多工单按卡分配 Blender 槽位。单 NVIDIA 卡优先尝试 NVENC，编码失败或时码、尺寸、码率未通过时保留渲染帧并使用 libx264 重新编码。
 
+执行端先建立全片镜头表，再按切镜和连续源帧细化动作。每段最多 112 帧，只允许修改本段的轨道字段。参考画面、模型配置和请求内容一致时可续用已通过校验的分段结果。制作员通过低清对比片复核改动，最多修改两轮后记录剩余偏差。批量任务在抽帧前为每单预留工作盘空间，重试时按照已解码的时间线重新估算。
+
+交付包中 `meta/rig.json` 记录逐骨驱动测试和全片变换误差，`meta/actor-geometry.json` 用于核对绑定前的人物名单。`meta/motion/alignment.json` 单独记录投影偏差和可测帧数，详见[动作对齐检查](docs/motion.md)。安装包中可用 `python scripts/verify_delivery.py 交付目录 --source 原片路径` 核对时间线、视频、音轨和骨架报告。
+
 服务节点的普通工单通过技术校验后自动提交。管理服务的 `human_required`、手动 OSS 交付及审批清单仍按原协议处理。冻结工程保持原 SHA-256，Codex 出片的可编辑骨架另存为 `model_3d/rigged.blend`。
 
 ## 安装和连接

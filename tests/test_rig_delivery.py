@@ -77,7 +77,7 @@ for start, end in [(1, 3), (4, 6)]:
         self.assertEqual((result["armatures"], result["bones_per_actor"], result["bones_checked"]), (2, 11, 22))
         self.run_blender(self.output, "--python-expr", f"""import bpy, json, sys
 from pathlib import Path
-from mathutils import Quaternion
+from mathutils import Quaternion, Vector
 sys.path.insert(0, {str(HERE)!r})
 from actor_guard import capture
 scene = bpy.context.scene
@@ -95,15 +95,85 @@ for frame, visible in [(1, 'Dancer'), (3, 'Dancer'), (4, 'Dancer.001'), (6, 'Dan
     assert [name for name, rig in rigs.items() if not rig.hide_viewport] == [visible]
 scene.frame_set(2)
 rig = rigs['Dancer']
+assert len(rig.pose.bones) == 11
 assert rig.pose.bones['forearm.L'].parent.name == 'upper_arm.L'
 assert rig.pose.bones['thigh.L'].parent.name == 'root'
 cube = scene.objects['Cube']
 assert cube.parent.parent == rig and cube.parent.parent_bone == 'forearm.L'
+segments = [obj for obj in rig.children if obj.get('movie_actor_body')]
+assert len(segments) == 10
+originals = {{obj: obj.matrix_world.translation.copy() for obj in [*segments, cube]}}
+shift = Vector((0.4, -0.2, 0.1))
+rig.pose.bones['root'].location += shift
+bpy.context.view_layer.update()
+for obj, original in originals.items():
+    assert (obj.matrix_world.translation - original - shift).length < 1e-5
 location = cube.matrix_world.translation.copy()
 bone = rig.pose.bones['upper_arm.L']
 bone.rotation_quaternion = bone.rotation_quaternion @ Quaternion((0, 0, 1), 0.4)
 bpy.context.view_layer.update()
 assert (cube.matrix_world.translation - location).length > 0.02
+""")
+
+    def test_drivers_and_shared_nla_motion_are_baked_once(self):
+        self.create(f"""from compile_shots import actor, key_rotation, rotation, span
+root, parts = actor('Dancer', dict(palette_role='lead'), scene.collection, Path({str(HERE / 'assets/基础模型.blend')!r}))
+arm = parts['forearm.L']
+arm.driver_add('rotation_euler', 0).driver.expression = 'frame / 10.0'
+arm.driver_add('show_name').driver.expression = 'frame > 3'
+torso = parts['torso']
+for f in (1, 6):
+    key_rotation(torso, rotation((0, f * 10, 0)), f)
+    torso.show_axis = f == 6
+    torso.keyframe_insert(data_path='show_axis', frame=f)
+animation = torso.animation_data
+action = animation.action
+animation.nla_tracks.new().strips.new('Motion', 1, action)
+animation.action = None
+cube = scene.objects['Cube']
+cube.rotation_mode = 'QUATERNION'
+cube.animation_data_create().action = action
+cube.animation_data.action_slot = action.slots[0]
+for obj in parts.values():
+    span(obj, 1, 6, 6)
+""")
+        result = self.export()
+        self.assertEqual(result["bones_checked"], 11)
+        self.run_blender(self.output, "--python-expr", """import bpy, math
+scene = bpy.context.scene
+arm = scene.objects['Dancer · forearm.L']
+torso = scene.objects['Dancer · torso']
+cube = scene.objects['Cube']
+assert [d.data_path for d in arm.animation_data.drivers] == ['show_name']
+for frame in (1, 6):
+    scene.frame_set(frame)
+    assert arm.show_name == torso.show_axis == (frame == 6)
+    assert abs(cube.rotation_quaternion.to_euler().y - math.radians(10 * frame)) < 1e-5
+""")
+
+    def test_detached_bone_fails_verification_even_for_static_pose(self):
+        self.run_blender("--factory-startup", "--python-expr", f"""import bpy, io, sys
+from pathlib import Path
+sys.path.insert(0, {str(HERE)!r})
+from compile_shots import actor
+from rig_delivery import bind_actor, find_actors, sample, verify
+scene = bpy.context.scene
+actor('Dancer', dict(palette_role='lead'), scene.collection, Path({str(HERE / 'assets/基础模型.blend')!r}))
+actors = find_actors(scene)
+reference = io.BytesIO()
+frames = range(1, 3)
+tracks, names = sample(scene, actors, frames, reference)
+details = bind_actor(actors['Dancer'], tracks, frames)
+rig = scene.objects[details['armature']]
+bpy.ops.object.mode_set(mode='EDIT')
+rig.data.edit_bones['head'].parent = None
+bpy.ops.object.mode_set(mode='OBJECT')
+try:
+    verify(scene, [details], frames, names, reference)
+except RuntimeError as error:
+    assert '骨骼层级' in str(error), str(error)
+else:
+    raise AssertionError('Detached head bone passed verification')
 """)
 
     def test_empty_cast_is_a_byte_identical_copy(self):

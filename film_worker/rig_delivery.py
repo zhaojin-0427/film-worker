@@ -13,15 +13,11 @@ from mathutils import Matrix, Quaternion, Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from artifact_staging import staging_directory
+from rig_checks import PARENT, TOLERANCE
 
 
-PARENT = {"root": None, "torso": "root", "head": "torso"}
-for side in ("L", "R"):
-    PARENT.update({f"upper_arm.{side}": "torso", f"forearm.{side}": f"upper_arm.{side}",
-                   f"thigh.{side}": "root", f"shin.{side}": f"thigh.{side}"})
 TRANSFORMS = {"location", "rotation_quaternion", "rotation_euler", "rotation_axis_angle", "scale",
               "delta_location", "delta_rotation_quaternion", "delta_rotation_euler", "delta_scale"}
-TOLERANCE = 0.0001
 GUIDE = """L3 人物骨骼编辑
 
 停在要修改的镜头，选中该镜头人物的「骨架」对象，切换到姿态模式。
@@ -68,8 +64,7 @@ def find_actors(scene):
     return actors
 
 
-def channel_bags(obj):
-    animation = obj.animation_data
+def channel_bags(animation):
     if animation and animation.action:
         for layer in animation.action.layers:
             for strip in layer.strips:
@@ -78,13 +73,44 @@ def channel_bags(obj):
                         yield bag
 
 
+def nla_clips(strips):
+    for strip in strips:
+        if strip.type == "CLIP":
+            yield strip
+        elif strip.type == "META":
+            yield from nla_clips(strip.strips)
+
+
+def remove_baked_transforms(obj):
+    animation = obj.animation_data
+    if not animation:
+        return
+    for driver in list(animation.drivers):
+        if driver.data_path in TRANSFORMS:
+            animation.drivers.remove(driver)
+
+    # The sampled pose already includes both the active action and NLA layers.
+    clips = (clip for track in animation.nla_tracks for clip in nla_clips(track.strips))
+    for source in (animation, *clips):
+        if not any(curve.data_path in TRANSFORMS for bag in channel_bags(source) for curve in bag.fcurves):
+            continue
+        if source.action.users > 1:
+            slot = source.action_slot_handle
+            source.action = source.action.copy()
+            source.action_slot_handle = slot
+        for bag in channel_bags(source):
+            for curve in list(bag.fcurves):
+                if curve.data_path in TRANSFORMS:
+                    bag.fcurves.remove(curve)
+
+
 @contextmanager
 def evaluate_hidden(scene):
     # Inactive shots otherwise expose stale matrices from the last visible frame.
     muted, hidden = [], []
     try:
         for obj in scene.objects:
-            for bag in channel_bags(obj):
+            for bag in channel_bags(obj.animation_data):
                 for curve in bag.fcurves:
                     if curve.data_path == "hide_viewport" and not curve.mute:
                         curve.mute = True
@@ -186,12 +212,7 @@ def bind_part(rig, obj, tag, offset, track, start):
         if default is None or (prop == "location" and tag == "root") or np.max(np.abs(values - default)) > 1e-6:
             key_track(rig, pose.path_from_id(prop), tag, start, values)
 
-    if obj.animation_data and obj.animation_data.action and obj.animation_data.action.users > 1:
-        obj.animation_data.action = obj.animation_data.action.copy()
-    for bag in channel_bags(obj):
-        for curve in list(bag.fcurves):
-            if curve.data_path in TRANSFORMS:
-                bag.fcurves.remove(curve)
+    remove_baked_transforms(obj)
     obj.constraints.clear()
     obj.parent, obj.parent_type, obj.parent_bone = rig, "BONE", tag
     obj.matrix_parent_inverse = (orientation @ Matrix.Translation((0, bone.length, 0))).inverted()
@@ -206,7 +227,7 @@ def bind_actor(actor, tracks, frames):
     for tag in PARENT:
         obj = actor[tag]
         bind_part(rig, obj, tag, offsets[tag], tracks[obj], frames.start)
-    for bag in channel_bags(actor["torso"]):
+    for bag in channel_bags(actor["torso"].animation_data):
         for curve in bag.fcurves:
             if curve.data_path == "hide_viewport" and not curve.mute:
                 for point in curve.keyframe_points:
@@ -239,6 +260,9 @@ def verify(scene, actors, frames, names, reference):
         # Exercise the reloaded poses, without saving the temporary rotations.
         for actor in actors:
             rig = scene.objects[actor["armature"]]
+            hierarchy = {bone.name: bone.parent.name if bone.parent else None for bone in rig.data.bones}
+            if hierarchy != PARENT:
+                raise RuntimeError(f"{rig.name} 的 L3 骨骼层级不完整")
             for tag, name in actor["parts"].items():
                 pose = rig.pose.bones[tag]
                 obj = scene.objects[name]
@@ -246,7 +270,7 @@ def verify(scene, actors, frames, names, reference):
                 original = pose.rotation_quaternion.copy()
                 pose.rotation_quaternion = original @ Quaternion((0, 0, 1), 0.1)
                 bpy.context.view_layer.update()
-                if obj.parent != rig or obj.parent_bone != tag or obj.matrix_world == before:
+                if obj.parent != rig or obj.parent_type != "BONE" or obj.parent_bone != tag or obj.matrix_world == before:
                     raise RuntimeError(f"{name} 未跟随骨骼 {tag} 运动")
                 pose.rotation_quaternion = original
                 bpy.context.view_layer.update()

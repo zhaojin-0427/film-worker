@@ -168,7 +168,8 @@ class Production:
         self.timeline = timeline
         self.count = len(timeline["pts"])
         if "disk_reserve_gib" in self.request:
-            required = hardware.estimate_bytes(self.profile, self.order, timeline)
+            required = hardware.estimate_bytes(self.profile, self.order, timeline,
+                                               local_batch=self.request.get("local_batch", False))
             if shutil.disk_usage(self.root).free < required + self.request["disk_reserve_gib"] * hardware.GIB:
                 raise OSError(f"{self.count} 帧制作空间不足，需额外预留 {required / hardware.GIB:.1f} GiB")
         self.final_size = timeline["width"], timeline["height"]
@@ -842,7 +843,7 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             "无法播放时，用 FFmpeg 从编码后的对比片解出连续画面并覆盖整条时间线。"
             "先核对 L3 外观和固定配色，再核对朝向、接触、主体位置、裁切、遮挡和动作节奏。"
             "发现偏差就修正工程或镜头表，执行端会重渲、重新编码并再次安排复查。"
-            "制作记录必须注明实际看过的帧段、改动和需要人工判断的偏差。"
+            "制作记录必须注明实际看过的帧段、改动和无法从原片确认的偏差。"
         )
         for round_number in range(3):
             self.progress("waiting_for_draft_blender")
@@ -861,14 +862,18 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             if round_number == 2:
                 instruction += "本轮只复核当前编码版本并更新制作记录，保留工程和镜头表，将剩余偏差交给后续审核。"
             evidence = dict(stamp, meta=digest(meta), rules=object_hash([quality.L3_RULES, review_instruction]))
-            if recorded() and model_recovery.read_state(receipt) == dict(evidence, record=digest(record)):
+            saved = model_recovery.read_state(receipt)
+            profile = saved.pop("model", None)
+            if recorded() and profile and saved == dict(evidence, record=digest(record)):
+                self.accept_evidence(profile)
                 return
             self.progress("codex_self_review")
             self.run_model(f"{instruction}\n\n以下是本工单制作资料和规则。在本阶段只执行上述自检要求。\n{prompt}",
                            "codex-self-review", context_hash=object_hash([evidence, instruction]))
             if (current() and recorded() and meta.is_file() and digest(meta) == evidence["meta"]
                     and media.read_json(self.stage / draft_review.STAMP) == stamp):
-                atomic_json(receipt, dict(evidence, record=digest(record)))
+                profile = {k: self.env.get(k) for k in ("codex_model", "codex_provider", "reasoning_effort")}
+                atomic_json(receipt, dict(evidence, record=digest(record), model=profile))
                 return
         raise EngineeringValidationError("当前工程缺少对应的完整对比片自检或制作记录")
 
@@ -984,17 +989,30 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
         return result
 
     def export_scene(self, scene, delivery, *, name="scene.blend"):
+        from .rig_checks import validate_rig
+
         self.progress("bind_rig")
         output = delivery / "model_3d" / name
         report = delivery / "meta/rig.json"
+        snapshot = scene.parent / ACTOR_GEOMETRY
+        if self.request.get("local_batch") and not snapshot.is_file():
+            raise ValueError("本地工程缺少 L3 人物快照，无法核验交付骨架")
+        report.unlink(missing_ok=True)
         with slot(Path(self.request["resources"]), "blender", self.request["render_slots"]):
             self.run_tool("bind-rig", self.blender_command("-b", "--disable-autoexec", str(scene),
                           "--python-exit-code", "1", "-P", str(HERE / "rig_delivery.py"),
                           "--", str(output), str(report)))
+        if not output.is_file() or not output.stat().st_size:
+            raise ValueError("缺少带骨架的交付工程")
         result = media.read_json(report)
-        if (not output.is_file() or result.get("verified") is not True or result.get("frames") != self.count
-                or (result.get("armatures") and result.get("bones_per_actor") != 11)):
-            raise ValueError("交付工程的骨骼驱动未通过全片验证")
+        if snapshot.is_file():
+            original = media.read_json(snapshot)
+            if not isinstance(original, dict):
+                raise ValueError("原工程人物快照无效")
+        else:
+            # Legacy frozen scenes may predate actor snapshots. Blender copies a prop-only scene verbatim.
+            original = {} if digest(output) == digest(scene) else None
+        validate_rig(result, self.count, original)
 
     def encode_pair(self, source, size, read, white, comparison):
         self.progress("encode_pair")

@@ -42,14 +42,7 @@ def review_size(timeline):
     return max(1, round(width * scale)), max(1, round(height * scale))
 
 
-def prepare_source(directory, source, requested_width):
-    ready = directory / "intake"
-    if ready.is_dir():
-        timeline = read_json(ready / "timeline.json")
-        check_review_frame_limit(len(timeline["pts"]))
-        return timeline
-    metadata, video, pts, base, duration, _ = intake.measure(source)
-    check_review_frame_limit(len(pts))
+def source_dimensions(video, requested_width):
     sar = video.get("sample_aspect_ratio", "1:1")
     sar = Fraction(sar.replace(":", "/")) if sar not in ("0:1", "N/A", None) else Fraction(1)
     dw, dh = Fraction(video["width"]) * sar, Fraction(video["height"])
@@ -58,6 +51,18 @@ def prepare_source(directory, source, requested_width):
         dw, dh = dh, dw
     width = even(requested_width or dw)
     height = even(width * dh / dw)
+    return dw, dh, width, height
+
+
+def prepare_source(directory, source, requested_width):
+    ready = directory / "intake"
+    if ready.is_dir():
+        timeline = read_json(ready / "timeline.json")
+        check_review_frame_limit(len(timeline["pts"]))
+        return timeline
+    metadata, video, pts, base, duration, _ = intake.measure(source)
+    check_review_frame_limit(len(pts))
+    dw, dh, width, height = source_dimensions(video, requested_width)
     audio = next((s for s in metadata["streams"] if s["codec_type"] == "audio"), None)
     timeline = dict(pts=[t - pts[0] for t in pts], time_base=str(base), end=int(duration / base),
                     duration=str(duration), fps=str(len(pts) / duration), source_sha256=intake.digest(source),

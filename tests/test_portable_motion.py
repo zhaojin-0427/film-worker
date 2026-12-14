@@ -1,10 +1,13 @@
 """Check platform-specific motion dependencies without downloading wheels or models."""
 import json
+import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
+import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from film_worker import selftest
@@ -12,6 +15,22 @@ from scripts import build_portable as portable
 
 
 class PortableMotionTests(unittest.TestCase):
+    def test_shipped_delivery_verifier_runs_outside_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stub = root / "python"
+            stub.mkdir()
+            args = SimpleNamespace(target="windows-x86_64", output=root, python_root=stub, tools=None)
+            with (patch.object(portable.subprocess, "run", side_effect=[Mock(stdout=""), Mock(stdout="a" * 40)]),
+                  patch.object(portable, "get_uv"), patch.object(portable, "package_wheels", return_value=[])):
+                portable.bundle(args)
+            with zipfile.ZipFile(next(root.glob("*.zip"))) as archive:
+                for name in ("scripts/verify_delivery.py", "film_worker/__init__.py", "film_worker/rig_checks.py"):
+                    archive.extract("film-worker/" + name, root)
+            result = subprocess.run([sys.executable, "-I", "film-worker/scripts/verify_delivery.py", "--help"],
+                                    cwd=root, capture_output=True, timeout=20, check=True)
+            self.assertIn(b"--source", result.stdout)
+
     def test_windows_pins_and_release_digest(self):
         root = portable.ROOT
         release = json.loads((root / "release.json").read_text(encoding="utf-8"))

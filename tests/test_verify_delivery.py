@@ -9,7 +9,8 @@ from pathlib import Path
 import av
 from PIL import Image
 
-from film_worker import bundles, media
+from film_worker import batch, bundles, media
+from film_worker.rig_checks import PARENT, SNAPSHOT
 from scripts import verify_delivery as verify
 
 
@@ -24,13 +25,15 @@ class DeliveryTests(unittest.TestCase):
             path = self.files / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
+        (self.files / "model_3d/scene.blend").write_bytes(b"fixture scene")
         self.timeline = dict(pts=[0, 200, 600, 900], time_base="1/1000", end=1200, duration="6/5",
                              fps="10/3", width=128, height=72, source_size=[128, 72], audio_index=None)
-        self.rig = dict(verified=True, armatures=1, bones_per_actor=11, bones_checked=11, frames=4,
-                        actors=[dict(bones=11, parts={str(i): str(i) for i in range(11)})],
+        parts = {tag: "Dancer · " + tag if parent else "Dancer" for tag, parent in PARENT.items()}
+        self.rig = dict(verified=True, armatures=1, bones_per_actor=11, bones_checked=11, frames=4, objects_checked=15,
+                        actors=[dict(name="Dancer", armature="Dancer · 骨架", bones=11, parts=parts)],
                         tolerance=0.0001, max_matrix_error=1e-6)
 
-    def make(self, *, swap=False, black=False, shift=False, fewer=False):
+    def make(self, *, swap=False, black=False, shift=False, fewer=False, version=1):
         size = (128, 72)
         sources = [Image.new("RGB", size, (v, 20, 10)) for v in (20, 110, 160, 230)]
         whites = [Image.new("RGB", size, "black" if black and n == 3 else "white") for n in range(4)]
@@ -51,7 +54,7 @@ class DeliveryTests(unittest.TestCase):
         media.write_json(self.files / "meta/timeline.json", dict(self.timeline, source_sha256=sha))
         media.write_json(self.files / "meta/motion/report.json", dict(source_sha256=sha, status="review", frame_count=4))
         media.write_json(self.files / "meta/rig.json", self.rig)
-        report = dict(job_id="test", type="local_batch", frame_count=4, source_sha256=sha,
+        report = dict(schema_version=version, job_id="test", type="local_batch", frame_count=4, source_sha256=sha,
                       final_size=dict(width=128, height=72))
         archive = self.root / "delivery.zip"
         bundles.build(self.files, report, archive)
@@ -98,6 +101,30 @@ class DeliveryTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(verify.main([str(self.root)]), 1)
         self.assertIn("file mismatch", json.loads(out.getvalue())["error"])
+
+    def test_offline_and_reuse_check_snapshot_even_with_consistent_digests(self):
+        self.make()
+        self.assertTrue(batch.completed(self.root, "test"))
+        for snapshot in (None, {}, {"geometry": {"wrong": []}}):
+            with self.subTest(snapshot=snapshot):
+                if snapshot is not None:
+                    media.write_json(self.files / SNAPSHOT, snapshot)
+                self.make(version=2)
+                with self.assertRaises(ValueError):
+                    batch.completed(self.root, "test")
+                with self.assertRaisesRegex(ValueError, "rig report"):
+                    verify.verify(self.root)
+        self.rig.update(armatures=0, bones_checked=0, objects_checked=0, actors=[], max_matrix_error=0)
+        media.write_json(self.files / SNAPSHOT, dict(schema_version=2, geometry={}, appearance={}))
+        self.make(version=2)
+        self.assertTrue(batch.completed(self.root, "test"))
+        self.assertTrue(verify.verify(self.root)["technical_passed"])
+        (self.files / "model_3d/scene.blend").write_bytes(b"")
+        self.make(version=2)
+        with self.assertRaisesRegex(ValueError, "交付工程为空"):
+            batch.completed(self.root, "test")
+        with self.assertRaisesRegex(ValueError, "交付工程为空"):
+            verify.verify(self.root)
 
     def test_audio_decodes_aac_and_checks_presence_and_length(self):
         path = self.root / "audio.m4a"

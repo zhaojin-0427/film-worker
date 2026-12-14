@@ -70,6 +70,10 @@ if os.environ.get("MOVIE_BUILTIN_RULES") == "1":
     for obj in scene.objects:
         if ROLE_PROPERTY in obj:
             apply_palette(obj, obj[ROLE_PROPERTY])
+    motion = Path(os.environ["MOVIE_JOB_TIMELINE"]).parent.parent / "motion"
+    if (motion / "report.json").is_file():
+        from motion_alignment import measure
+        measure(scene, timeline, motion)
 bpy.ops.file.pack_all()
 check_external_paths()
 bpy.ops.wm.save_as_mainfile(filepath=bpy.data.filepath)

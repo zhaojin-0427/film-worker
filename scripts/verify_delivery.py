@@ -11,6 +11,10 @@ from pathlib import Path
 import av
 from PIL import Image, ImageChops, ImageStat
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from film_worker.rig_checks import delivery_rig
+
 
 WHITE = "white_model/white.mp4"
 PAIR = "comparison/comparison.mp4"
@@ -54,7 +58,7 @@ def package(root, original):
     check(len(targets) == 1 and entries[targets[0]]["sha256"] == report["source_sha256"], "source mismatch")
     if original is not None:
         check(digest(original) == report["source_sha256"], "original source SHA-256 mismatch")
-    return report, targets[0]
+    return report, targets[0], entries
 
 
 def audio(path, role, timeline):
@@ -184,19 +188,17 @@ def inspect_frames(streams, times):
 
 
 def verify(root, original=None):
-    report, source = package(root, original)
+    report, source, entries = package(root, original)
     folder = root / "files"
     timeline = json.loads((folder / "meta/timeline.json").read_bytes())
     motion = json.loads((folder / "meta/motion/report.json").read_bytes())
-    rig = json.loads((folder / "meta/rig.json").read_bytes())
     count = report["frame_count"]
     check(motion["frame_count"] == count and motion["status"] in ("ok", "review") and
           motion["source_sha256"] == timeline["source_sha256"] == report["source_sha256"], "motion report mismatch")
-    actors = rig["armatures"]
-    check(rig["verified"] is True and rig["frames"] == count and actors == len(rig["actors"])
-          and rig["bones_per_actor"] == 11 and rig["bones_checked"] == actors * 11
-          and all(a["bones"] == len(a["parts"]) == 11 for a in rig["actors"])
-          and 0 <= rig["max_matrix_error"] <= rig["tolerance"] <= 0.0001, "rig report mismatch")
+    try:
+        rig = delivery_rig(folder, report, entries)
+    except ValueError as exc:
+        raise ValueError(f"rig report mismatch: {exc}") from exc
     times = [t * Fraction(timeline["time_base"]) for t in timeline["pts"] + [timeline["end"]]]
     check(len(times) == count + 1 and count > 0 and times[0] == 0 and times[-1] == Fraction(timeline["duration"])
           and all(a < b for a, b in zip(times, times[1:])), "invalid timeline")

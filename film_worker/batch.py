@@ -9,6 +9,7 @@ import threading
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import bundles, hardware, media, model, model_recovery, quality, settings
@@ -37,6 +38,9 @@ class LocalProduction(Production):
         return author(self, name, extra)
 
     def package_review(self, scene, meta):
+        from .actor_guard import ACTOR_GEOMETRY
+        from .rig_checks import SNAPSHOT
+
         source = self.sources["source_video"]
         if digest(source) != self.timeline["source_sha256"]:
             raise ValueError("制作途中原片已更改，停止交付")
@@ -58,12 +62,13 @@ class LocalProduction(Production):
                                  formal=False)
             approved = self.audit_delivery(scene, meta, comparison)
             self.export_scene(scene, stage)
+            shutil.copyfile(scene.parent / ACTOR_GEOMETRY, stage / SNAPSHOT)
             shutil.copyfile(meta, stage / "meta/scene.jsonl")
             shutil.copyfile(self.root / "intake/timeline.json", stage / "meta/timeline.json")
             shutil.copyfile(self.stage / "制作记录.md", stage / "meta/制作记录.md")
             if (self.root / "motion").is_dir():
                 shutil.copytree(self.root / "motion", stage / "meta/motion")
-            report = dict(schema_version=1, type="local_batch", job_id=self.order["job_id"],
+            report = dict(schema_version=2, type="local_batch", job_id=self.order["job_id"],
                           source_sha256=self.timeline["source_sha256"], frame_count=self.count,
                           final_size=dimensions(size), environment=self.env, encoder=codec,
                           production_method="codex_trial", dual_role_review=self.dual_role,
@@ -102,6 +107,33 @@ def job_request(source, root, config, tools, plan, versions):
                 paths={"source_video": str(source)}, environment=settings.environment(config, versions, profile),
                 motion_models=str(Path(models).resolve()), resources=str(root / "resources"),
                 disk_reserve_gib=config["disk_reserve_gib"], **plan["limits"])
+
+
+def job_disk_bytes(directory, request):
+    profile = request["production"]
+    order = request["assignment"]["input_manifest"]
+    cached = directory / "intake/timeline.json"
+    if cached.is_file():
+        timeline = media.read_json(cached)
+    elif probe := request["tools"].get("ffprobe"):
+        # Count packets without decoding frames, including containers with no declared frame count.
+        command = [probe, "-v", "error", "-select_streams", "V:0", "-count_packets", "-show_entries",
+                   "stream=width,height,sample_aspect_ratio,nb_frames,nb_read_packets:stream_side_data=rotation",
+                   "-of", "json", request["paths"]["source_video"]]
+        result = subprocess.run(command, capture_output=True, check=True, timeout=30, creationflags=hardware.NO_WINDOW)
+        streams = json.loads(result.stdout)["streams"]
+        if not streams:
+            raise ValueError("未找到视频流")
+        video = streams[0]
+        count = max((int(video[k]) for k in ("nb_frames", "nb_read_packets") if str(video.get(k)).isdigit()),
+                    default=0)
+        if not count:
+            raise ValueError("无法读取视频帧数")
+        dw, dh, width, height = media.source_dimensions(video, profile["final_width"])
+        timeline = dict(frame_count=count, display_size=[round(dw), round(dh)], width=width, height=height)
+    else:
+        return request["hardware"]["disk_estimate_bytes"]
+    return hardware.estimate_bytes(profile, order, timeline, local_batch=True)
 
 
 def execute(directory, request, cancelled):
@@ -149,6 +181,8 @@ def deliver(directory, dest, result):
 
 
 def completed(path, key):
+    from .rig_checks import delivery_rig
+
     if not path.exists():
         return False
     receipt = media.read_json(path / "receipt.json")
@@ -156,13 +190,17 @@ def completed(path, key):
     with zipfile.ZipFile(path / "delivery.zip") as archive:
         original = archive.read("index.json")
     index = json.loads(original)
+    files = index.pop("files")
+    entries = {row["path"] for row in files}
     required = {"model_3d/scene.blend", "white_model/white.mp4", "comparison/comparison.mp4", "meta/rig.json",
-                "meta/video-technical.jsonl", "meta/motion/report.json"}
-    if (receipt["report"]["job_id"] != key or index["job_id"] != key or index_path.read_bytes() != original
+                "meta/video-technical.jsonl", "meta/motion/report.json", "meta/timeline.json"}
+    if (receipt["report"] != index or index["type"] != "local_batch" or index["job_id"] != key
+            or index_path.read_bytes() != original
             or digest(path / "delivery.zip") != receipt["sha256"]
-            or not required.issubset(row["path"] for row in index["files"])
-            or any(digest(path / "files" / bundles.safe_path(row["path"])) != row["sha256"] for row in index["files"])):
+            or len(entries) != len(files) or not required <= entries
+            or any(digest(path / "files" / bundles.safe_path(row["path"])) != row["sha256"] for row in files)):
         raise ValueError(f"已有交付内容发生变化，保留原文件 {path}")
+    delivery_rig(path / "files", index, entries)
     return True
 
 
@@ -181,6 +219,31 @@ def run_batch(root, config, inputs, output, retries=1, *, cancelled=None, notify
     batch.mkdir(parents=True, exist_ok=True)
     rows = [{"source": str(p), "state": "queued"} for p in sources]
     lock = threading.Lock()
+    capacity = threading.Condition()
+    minimum_free = cfg["disk_reserve_gib"] * hardware.GIB
+    active_bytes = 0
+
+    @contextmanager
+    def reserve_disk(required):
+        nonlocal active_bytes
+        with capacity:
+            while True:
+                if cancelled.is_set():
+                    raise InterruptedError("已停止批量制作，保留断点")
+                free = shutil.disk_usage(root).free
+                if free >= minimum_free + active_bytes + required:
+                    active_bytes += required
+                    break
+                if not active_bytes:
+                    raise ValueError(f"磁盘空间不足，剩余 {free / hardware.GIB:.2f} GiB，"
+                                     f"本单预计用量 {required / hardware.GIB:.2f} GiB，须另预留 {cfg['disk_reserve_gib']} GiB")
+                capacity.wait(.25)
+        try:
+            yield
+        finally:
+            with capacity:
+                active_bytes -= required
+                capacity.notify_all()
 
     def change(row, **updates):
         with lock:
@@ -216,12 +279,11 @@ def run_batch(root, config, inputs, output, retries=1, *, cancelled=None, notify
                 for attempt in range(1, retries + 2):
                     if cancelled.is_set():
                         return change(row, state="cancelled")
-                    change(row, state="running", directory=str(directory), attempt=attempt)
                     try:
-                        if shutil.disk_usage(root).free < plan["disk_estimate_bytes"] + cfg["disk_reserve_gib"] * hardware.GIB:
-                            raise OSError("剩余磁盘空间低于本单预计用量和预留空间")
-                        result = execute(directory, request, cancelled)
-                        deliver(directory, target, result)
+                        with reserve_disk(job_disk_bytes(directory, request)):
+                            change(row, state="running", directory=str(directory), attempt=attempt)
+                            result = execute(directory, request, cancelled)
+                            deliver(directory, target, result)
                     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                         if attempt > retries or cancelled.is_set():
                             raise
