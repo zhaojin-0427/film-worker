@@ -38,6 +38,95 @@ class HandoffRangeTests(unittest.TestCase):
 class HandoffTests(unittest.TestCase):
     run_blender = support_fixture.ContactSupportTests.run_blender
 
+    def test_joint_fit_checks_final_arms_and_backtracks(self):
+        self.run_blender('''
+from types import SimpleNamespace
+from unittest.mock import patch
+import numpy as np
+import support_handoff as solver
+from contact_math import TAGS
+from contact_solver import _geometry
+
+# Small cubes at the pivots isolate the moving-arm collision from other anatomy.
+cube = box('pivot', (0,0,0), (.08,.08,.08))
+case = box('case', (3,0,1), (.106,.032,.071))
+case.rotation_quaternion = rotation((15,-8,6))
+scene.frame_set(1)
+world = case.matrix_world.copy()
+shoulders = [world @ Vector(p) for p in ((.2,.4,.3),(.4,.3,.4))]
+near, spread = solver._surfaces(case, world, world.inverted(), shoulders)
+assert (near[0] - near[1]).length < 1e-5
+assert (spread[0] - spread[1]).length > .095
+for point in spread:
+    hit, nearest, _, _ = case.closest_point_on_mesh(world.inverted() @ point)
+    assert hit and (world @ nearest - point).length < 1e-5
+
+shape = _geometry(dict.fromkeys(TAGS, cube))
+turn = np.array([[0.,0.,np.pi / 2], [0.,0.,0.]])
+for second in ('first', 'other'):
+    left, right = ('first', TAGS.index('upper_arm.L')), (second, TAGS.index('upper_arm.R'))
+    initial = {}
+    for n, actor_name in enumerate(dict.fromkeys(('first', second))):
+        initial[actor_name] = np.tile(np.eye(4), (len(TAGS), 1, 1))
+        initial[actor_name][:,0,3] = 10 + 20*n + np.arange(len(TAGS))
+    initial['first'][left[1]:left[1]+2,:3,3] = [(0,0,1), (0,-1,1)]
+    initial[second][right[1]:right[1]+2,:3,3] = [(2,0,1), (1,0,1)]
+    geometry = dict.fromkeys(initial, shape)
+    support = dict.fromkeys(initial, (SimpleNamespace(floor=[0.]), []))
+    tips = dict.fromkeys((left, right), np.zeros(3))
+    def fit(a, b, hands):
+        poses = {name: p.copy() for name, p in initial.items()}
+        def choices(shoulder, *args):
+            return a if shoulder.x == 0 else b
+        with patch.object(solver, '_choices', choices), patch.object(solver, '_targets',
+                return_value=[(0., Vector(), [Vector(), Vector()])]):
+            result = solver._fit(case, hands, None, poses, geometry, support, tips, 0, {}, Vector())
+        return poses, result
+
+    # The first elbow needs the space vacated by the second elbow.
+    poses, result = fit([turn], [turn], [left, right])
+    assert result and set(result[0]) == {left, right}
+    assert np.allclose(poses['first'][left[1]+1,:3,3], (1,0,1))
+    assert np.allclose(poses[second][right[1]+1,:3,3], (2,-1,1))
+    # Leaving the second elbow in place forces another first-arm candidate.
+    still = np.zeros_like(turn)
+    for hands in ([left, right], [right, left]):
+        poses, result = fit([turn, 2*turn], [still], hands)
+        assert result and np.allclose(result[0][left], 2*turn)
+    poses, result = fit([turn], [still], [left, right])
+    assert result is None and all(np.array_equal(poses[k], initial[k]) for k in initial)
+''')
+
+    def test_clearance_moves_only_an_idle_hand_near_the_same_exchange(self):
+        self.run_blender('''
+import numpy as np
+from unittest.mock import patch
+import support_handoff as solver
+
+active, other, idle = ('a',4), ('b',6), ('a',6)
+poses = {'a':np.tile(np.eye(4), (len(solver.TAGS),1,1))}
+before = poses['a'].copy()
+def solve(schedule):
+    return solver._clearance_fit(10, 'case', None, schedule, None, poses, {}, {}, {}, 0, {}, Vector())
+
+with patch.object(solver, '_fit', return_value=({}, Vector())) as fit, patch.object(solver, '_clear') as clear:
+    for at, label, busy in ((7,'case',False), (13,'case',False), (9,'bag',False), (11,'case',True)):
+        pair = {'case':[active,other]}
+        if busy:
+            pair['bag'] = [idle]
+        assert solve({10:pair,at:{label:[idle]}}) is None
+    fit.assert_not_called()
+    schedule = {10:{'case':[active,other]},12:{'case':[idle]}}
+    clear.side_effect = lambda *args: len(args) == 6
+    assert solve(schedule) is None
+    assert np.array_equal(before,poses['a'])
+    clear.side_effect = None
+    clear.return_value = True
+    change, shift = solve(schedule)
+    assert list(change) == [idle] and np.degrees(np.linalg.norm(change[idle])) <= 12.001
+    assert np.array_equal(before[:6],poses['a'][:6])
+''')
+
     def test_two_actors_share_a_projected_prop_then_release(self):
         self.run_blender('''
 import numpy as np

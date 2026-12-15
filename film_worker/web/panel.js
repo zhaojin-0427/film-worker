@@ -406,7 +406,8 @@ function showBatchItem(row) {
       facts.push(stats.calls_without_usage ? `已记录 ${tokens} Token，${stats.calls_without_usage} 次未返回用量` : `${tokens} Token`);
     }
     item.append(element("p", "batch-detail", facts.join(" · ")));
-    const phases = {motion: "动作分析", author: "制作", compile: "编译与接触修正", preview: "预览", self_review: "自检",
+    const phases = {motion: "动作分析", author: "制作", engineering_repair: "工程返修", visual_repair: "画面返修",
+      compile: "编译与接触修正", preview: "预览", self_review: "自检",
       render: "正式渲染", bind: "绑定", encode: "编码", verify: "验收"};
     const times = Object.entries(stats.seconds).map(([phase, value]) => `${phases[phase] || phase} ${elapsed(value)}`);
     if (times.length) item.append(element("p", "batch-detail", times.join(" · ")));

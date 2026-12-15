@@ -90,6 +90,23 @@ def keys(entries, start, end):
         yield f, entry
 
 
+def object_keys(entries, start, end):
+    """Short uv keys reuse the last calibration on this track, never a cached world position."""
+    calibration = None
+    for frame, entry in keys(entries, start, end):
+        if 'at' in entry:
+            calibration = None
+        if 'uv' in entry:
+            if 'screen_h' not in entry and 'depth' not in entry:
+                if not calibration:
+                    raise ValueError(f'F{frame} 首次使用 uv 或从 at 切回时需要 screen_h 或 depth')
+                entry = {**calibration, **entry}
+            if 'depth' in entry and 'screen_h' in entry:
+                raise ValueError(f'F{frame} 的 uv 只能指定 screen_h 或 depth 中的一项')
+            calibration = {k: entry[k] for k in ('anchor', 'screen_h', 'depth') if k in entry}
+        yield frame, entry
+
+
 def span(ob, start, end, count):
     for attr in ("hide_render", "hide_viewport"):
         states = {1: True, start: getattr(ob, attr)}
@@ -307,7 +324,7 @@ def build_shot(shot, definitions, scene, library):
                 raise ValueError(f"循环挂接 {name}")
             ob.parent = target
         height = positive(spec.get("height", spec.get("size", [1, 1, 1.72 if name in joints else 1])[2]))
-        for f, entry in keys(track, start, end):
+        for f, entry in object_keys(track, start, end):
             if "uv" in entry:
                 if parent or "at" in entry:
                     raise ValueError("画面坐标只能用于无父级物体，并与 at 择一")

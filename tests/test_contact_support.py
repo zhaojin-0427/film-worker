@@ -46,6 +46,26 @@ def key(ob, f, position):
                                     timeout=90, encoding='utf-8', errors='replace')
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_sparse_projection_keys_keep_calibration_on_one_track_only(self):
+        self.run_blender('''
+from compile_shots import object_keys
+short = dict(f=3, uv=[-.2,1.1])
+keys = [dict(f=1, uv=[0,0], depth=1.5, anchor=.52), dict(f=2, pose={}), short,
+        dict(f=4, uv=[0,0], anchor=.25), dict(f=5, uv=[0,0]), dict(f=6, uv=[0,0], screen_h=.9),
+        dict(f=7, uv=[0,0])]
+filled = dict(object_keys(keys, 1, 7))
+assert filled[3] == dict(short, depth=1.5, anchor=.52) and 'anchor' not in short
+assert filled[5] == dict(keys[4], depth=1.5, anchor=.25)
+assert filled[7] == dict(keys[6], screen_h=.9)
+for bad in [[short], [keys[0],dict(f=2,at=[0,0,0]),short], [dict(short,depth=1,screen_h=.5)]]:
+    try:
+        list(object_keys(bad, bad[0]['f'], 3))
+    except ValueError as exc:
+        assert 'uv' in str(exc)
+    else:
+        raise AssertionError(bad)
+''')
+
     def test_grouped_floor_world_height_motion_and_explicit_overrides(self):
         self.run_blender('''
 hall = prop('hall', dict(kind='group', parts=[dict(name='floor', kind='box',

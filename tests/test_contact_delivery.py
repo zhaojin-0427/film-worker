@@ -59,6 +59,14 @@ class ContactDeliveryTests(unittest.TestCase):
         atomic_json(self.plan, {'version': 0})
         self.issue = dict(start=2, end=3, issue='左小腿穿过地板')
 
+    def test_model_timing_separates_repairs_from_authoring_and_self_review(self):
+        with patch.object(self.worker, 'author_segment'):
+            for name in ('codex', 'codex-repair', 'codex-self-review', 'codex-visual-repair'):
+                self.worker.run_model('prompt', name)
+        stats = job_metrics.snapshot(self.root)
+        self.assertEqual(stats['repairs'], 2)
+        self.assertEqual(set(stats['seconds']), {'author', 'engineering_repair', 'visual_repair', 'self_review'})
+
     def test_counts_frames_once_and_separates_disjoint_ranges(self):
         report = report_for(self.source, self.scene, [hit(1), hit(2, .07), hit(4)])
         self.assertEqual(report['summary'], dict(actors=1, corrected_frames=4, before_frames=4,

@@ -25,7 +25,11 @@ class LocalProduction(Production):
     """Local jobs use a single read-only self-review plus an optional independent auditor."""
 
     def run_model(self, text, name, *, resume=None, context_hash=None):
-        with job_metrics.timed(self.root, 'self_review' if name == 'codex-self-review' else 'author'):
+        phase = {'codex-self-review': 'self_review', 'codex-repair': 'engineering_repair',
+                 'codex-visual-repair': 'visual_repair'}.get(name, 'author')
+        if phase in ('engineering_repair', 'visual_repair'):
+            job_metrics.record(self.root, repairs=1)
+        with job_metrics.timed(self.root, phase):
             return self.author_segment(text, name, resume=resume, context_hash=context_hash)
 
     def author_segment(self, text, name, *, resume=None, context_hash=None):
