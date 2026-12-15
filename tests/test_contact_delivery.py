@@ -11,6 +11,7 @@ from PIL import Image
 from film_worker import (batch, bundles, contact_checks as contacts, draft_review, job_metrics, media, shot_draft,
                          visual_plan)
 from film_worker.engineering_checks import EngineeringValidationError
+from film_worker.actor_guard import ACTOR_GEOMETRY
 from film_worker.protocol import digest
 from film_worker.rig_checks import PARENT, SNAPSHOT
 from film_worker.settings import atomic_json
@@ -53,6 +54,7 @@ class ContactDeliveryTests(unittest.TestCase):
         self.stage = self.worker.stage
         self.scene, self.meta = self.stage / 'scene.blend', self.stage / 'meta.jsonl'
         self.scene.write_bytes(b'prepared scene')
+        atomic_json(self.stage / ACTOR_GEOMETRY, {'schema_version': 2})
         self.meta.write_text('{"start_frame":1,"end_frame":4,"description":"actor"}\n')
         self.report = self.stage / contacts.REPORT
         self.plan = self.stage / 'shot-plan.json'
@@ -165,7 +167,7 @@ class ContactDeliveryTests(unittest.TestCase):
             render.assert_called_once_with(self.scene, self.worker.final_size, 'final')
 
     def test_prepared_job_rechecks_shot_plan_and_contact_report_after_cache_hit(self):
-        evidence = ['.author-review.json', '制作记录.md', draft_review.MOVIE, draft_review.STAMP]
+        evidence = ['.author-review.json', '制作记录.md', draft_review.MOVIE, draft_review.STAMP, ACTOR_GEOMETRY]
 
         def prepare(*args, **kwargs):
             atomic_json(self.report, report_for(self.source, self.scene))
@@ -198,9 +200,12 @@ class ContactDeliveryTests(unittest.TestCase):
                 self.assertEqual(author.call_count, index)
             (self.stage / '制作记录.md').write_bytes(b'overwritten')
             self.worker.create_review(self.source)
-            self.assertEqual(author.call_count, 9)
+            self.assertEqual(author.call_count, 10)
+            (self.stage / ACTOR_GEOMETRY).write_bytes(b'updated')
+            self.worker.create_review(self.source)
+            self.assertEqual(author.call_count, 11)
 
-    def package(self, version, *, contact_report=None, declare=True):
+    def package(self, version, *, contact_report=None, declare=True, record=None):
         """Rebuild every digest to exercise semantic checks independent of zip integrity."""
         files, archive = self.root / 'fixture', self.worker.output / 'delivery.zip'
         for name in ('white_model/white.mp4', 'comparison/comparison.mp4', 'meta/video-technical.jsonl',
@@ -218,13 +223,74 @@ class ContactDeliveryTests(unittest.TestCase):
         report = dict(schema_version=version, type='local_batch', job_id='demo', frame_count=4,
                       source_sha256=digest(self.source))
         if declare:
-            report['contact_version'] = contacts.VERSION
+            report['contact_version'] = contact_report['version'] if contact_report else contacts.VERSION
+        target = files / 'meta/制作记录.md'
+        if record:
+            target.write_bytes(record.read_bytes())
+        else:
+            target.unlink(missing_ok=True)
         if contact_report is not None:
             contact_report.setdefault('rigged', digest(files / 'model_3d/scene.blend'))
             atomic_json(files / 'meta' / contacts.REPORT, contact_report)
         bundles.build(files, report, archive)
         atomic_json(self.root / 'request.json', self.worker.request)
         return dict(report=report, sha256=digest(archive))
+
+    def reviewed_residual(self):
+        report = report_for(self.source, self.scene, [hit(3)])
+        report.update(compiled=digest(self.scene), visibility=dict(risk_frames=[3], offscreen_frames=[]))
+        atomic_json(self.report, dict(report, verified=False))
+        movie, record = self.stage / draft_review.MOVIE, self.stage / '制作记录.md'
+        movie.write_bytes(b'comparison')
+        record.write_text('F1 至 F4 全片核对，F3 遮挡无法确认。', encoding='utf-8')
+        evidence = dict(review_version=contacts.REVIEW_VERSION, frame_count=4, verdict='pass',
+                        source=digest(self.source), scene=digest(self.scene), contacts=digest(self.report),
+                        movie=digest(movie), record=digest(record))
+        atomic_json(self.stage / '.author-review.json', evidence)
+        return report, record, evidence
+
+    def test_matching_review_covers_residual_through_render_publish_and_reuse(self):
+        report, record, _ = self.reviewed_residual()
+        contacts.attach_review(report, self.report)
+        atomic_json(self.report, report)
+        with (patch.object(self.worker, 'render', side_effect=AssertionError('render reached')),
+              self.assertRaisesRegex(AssertionError, 'render reached')):
+            self.worker.package_review(self.scene, self.meta)
+        result = self.package(3, contact_report=report, record=record)
+        dest = self.root / 'published'
+        batch.deliver(self.root, dest, result)
+        self.assertTrue(batch.completed(dest, 'demo'))
+
+    def test_stale_review_block_and_changed_measurement_cannot_approve_risk(self):
+        report, record, evidence = self.reviewed_residual()
+        receipt = self.stage / '.author-review.json'
+        for key in evidence:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, '全片自检记录'):
+                atomic_json(receipt, dict(evidence, **{key: 'block' if key == 'verdict' else 'b' * 64}))
+                contacts.attach_review(report, self.report)
+        atomic_json(receipt, evidence)
+        contacts.attach_review(report, self.report)
+        for changed in (dict(report, visual_review=dict(report['visual_review'], verdict='block')),
+                        dict(report, visual_review=dict(report['visual_review'], contacts='0' * 64)),
+                        dict(report, version=1), dict(report, visibility={'risk_frames': []})):
+            with self.assertRaisesRegex(ValueError, '全片自检记录'):
+                contacts.check(changed, 4, digest(self.source), scene=self.scene, record=record)
+        result = self.package(3, contact_report=report)
+        with self.assertRaisesRegex(ValueError, '制作记录'):
+            batch.deliver(self.root, self.root / 'bad-package', result)
+        report['actors'][0]['body']['after'] = measurements([hit(4)])
+        contacts.summarize(report)
+        with self.assertRaisesRegex(ValueError, '全片自检记录'):
+            contacts.check(report, 4, digest(self.source), record=record)
+
+    def test_clean_legacy_contact_report_reusable_but_never_approves_residuals(self):
+        report = dict(report_for(self.source, self.scene), version=1)
+        result = self.package(3, contact_report=report)
+        batch.deliver(self.root, self.root / 'legacy', result)
+        self.assertTrue(batch.completed(self.root / 'legacy', 'demo'))
+        report = dict(report_for(self.source, self.scene, [hit(3)]), version=1)
+        with self.assertRaisesRegex(ValueError, '全片自检记录'):
+            contacts.check(report, 4, digest(self.source))
 
     def test_historical_packages_remain_reusable_and_current_packages_require_contacts(self):
         for version in (1, 2, 3):
@@ -330,13 +396,23 @@ class ContactDeliveryTests(unittest.TestCase):
         self.worker.run_tool.assert_not_called()
         self.assertTrue(self.receipt.is_file())
 
-    def test_measured_issue_stops_before_preview_or_model(self):
+    def test_measured_issue_reaches_one_preview_and_one_visual_verdict(self):
         calls = self.draft(measured=True)
-        with self.assertRaisesRegex(ValueError, '严重接触异常'):
+        for _ in range(2):
             self.worker.complete_draft(self.source, '')
-        self.assertEqual(calls, [])
-        self.assertEqual(self.worker.run_tool.call_count, 1)
-        self.assertEqual(job_metrics.snapshot(self.root)['previews'], 0)
+        self.assertEqual(calls, ['codex-self-review'])
+        self.assertEqual(self.worker.run_tool.call_count, 2)
+        self.assertEqual(job_metrics.snapshot(self.root)['previews'], 1)
+        self.assertEqual(job_metrics.snapshot(self.root)['self_review_rounds'], 1)
+        self.assertFalse(self.block.exists())
+        self.assertEqual(media.read_json(self.receipt)['verdict'], 'pass')
+
+    def test_measured_visible_defect_still_blocks_without_extra_attempt(self):
+        calls = self.draft(measured=True, residual=True)
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, '隔离.*左小腿'):
+                self.worker.complete_draft(self.source, '')
+        self.assertEqual(calls, ['codex-self-review'])
         self.assertEqual(media.read_json(self.block)['issues'], [self.issue])
         self.assertFalse(self.receipt.exists())
 
@@ -363,12 +439,13 @@ class ContactDeliveryTests(unittest.TestCase):
     def test_final_validation_failure_cannot_restart_authoring(self):
         with (patch.object(self.worker, 'author') as author,
               patch.object(self.worker, 'validate_scene', side_effect=EngineeringValidationError('保存后穿模')),
-              self.assertRaisesRegex(ValueError, '隔离.*保存后穿模')):
+              self.assertRaisesRegex(ValueError, '工程复检未通过.*保存后穿模')):
             self.worker.create_review(self.source)
         author.assert_called_once_with(self.source)
+        self.assertFalse((self.root / 'quality-blocked.json').exists())
         self.assertFalse((self.stage / '.engineering-repair-attempted').exists())
 
-    def test_invalid_visual_patch_isolated_without_second_call_or_engineering_retry(self):
+    def test_invalid_visual_patch_has_no_verdict_or_engineering_retry(self):
         self.worker.request['model_slots'] = 1
         self.worker.timeline.update(display_size=[160, 90], time_base='1/24', end=4, fps='24', audio_index=None)
         atomic_json(self.stage / 'draft-context.json', {'candidates': [1]})
@@ -392,12 +469,10 @@ class ContactDeliveryTests(unittest.TestCase):
               patch.object(self.worker, 'run_tool', side_effect=AssertionError('unexpected Blender call')),
               patch.object(visual_plan, 'motion_context', return_value=''),
               patch.object(visual_plan, 'invoke', return_value=invalid) as invoke,
-              self.assertRaisesRegex(ValueError, '隔离.*只接受 pass')):
+              self.assertRaisesRegex(ValueError, '自检记录未完成.*只接受 pass')):
             self.worker.create_review(self.source)
         self.assertEqual([call.args[1] for call in invoke.call_args_list], ['codex-self-review-00001-00004'])
-        blocked = media.read_json(self.root / 'quality-blocked.json')
-        self.assertEqual(blocked['issues'], [])
-        self.assertIn('只接受 pass', blocked['error'])
+        self.assertFalse((self.root / 'quality-blocked.json').exists())
         self.assertEqual(media.read_json(self.plan), plan)
         self.assertFalse((self.stage / '.engineering-repair-attempted').exists())
         self.assertFalse((self.stage / '.author-review.json').exists())

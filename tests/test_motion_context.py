@@ -110,10 +110,21 @@ class MotionContextTest(unittest.TestCase):
                          samples=[dict(frame=n, median_px=px) for n, px in
                                   [(3, 99), (15, 50), (12, 20), (55, 8), (65, 18)]]))
         priority, required = visual_plan.risk_frames(self.worker)
-        self.assertEqual(required, set(range(1, 11)))
+        self.assertEqual(required, set(range(2, 9)))
+        self.assertEqual(visual_plan.neighbours(required, self.worker.count), set(range(1, 11)))
         self.assertEqual(visual_plan.focus_frames(priority, range(1, 41)), [4, 15, 29])
         self.assertEqual(visual_plan.focus_frames(priority, range(41, 75)), [48, 65, 60])
         self.assertEqual(visual_plan.focus_frames(priority, [2, 4, 5, 6, 55]), [4])
+
+    def test_offscreen_only_is_not_a_detail_but_unknown_and_independent_risks_are(self):
+        media.write_json(self.worker.stage / 'contacts.json', dict(peak_frames=[4, 17], focus_frames=[4, 8],
+                         unresolved=[dict(start=3, end=9), dict(start=15, end=18)],
+                         visibility=dict(offscreen_frames=[4, 8, 17], unknown_frames=[9], risk_frames=[9, 16])))
+        media.write_json(self.motion / 'alignment.json', dict(source_sha256='clip', risk_frames=[4]))
+        priority, required = visual_plan.risk_frames(self.worker)
+        self.assertEqual(required, {9, 16})
+        self.assertEqual(priority[0], [9, 16])
+        self.assertEqual(visual_plan.focus_frames(priority, [4, 8, 17]), [4])
 
     def test_tracking_without_alignment_and_mismatched_source(self):
         media.write_json(self.motion / 'report.json', dict(issues=[dict(kind='identity', focus=33)]))

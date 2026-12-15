@@ -1,6 +1,5 @@
 """Render one specified size from the immutable prepared Blender scene."""
 import argparse
-import json
 import shutil
 import sys
 from pathlib import Path
@@ -11,10 +10,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from engineering_checks import require_cycles
 from hardware_blender import check_backend, select_device, set_gpu_cache
 from render_static import static_neighbors
+from render_stats import write_counts
 
 
 def render(output, backend, width, height, threads, *, draft=False, cache_dir=None, numbers=None, device_id=None,
-           reuse_static=False):
+           reuse_static=False, stats_id=None):
     scene = bpy.context.scene
     require_cycles(scene.render.engine)
     scene.render.resolution_x = width
@@ -36,8 +36,6 @@ def render(output, backend, width, height, threads, *, draft=False, cache_dir=No
         raise ValueError("试渲帧号超出工程时间线")
     numbers = numbers or range(scene.frame_start, scene.frame_end + 1)
     if reuse_static:
-        stats = output / '.render-stats.json'
-        stats.unlink(missing_ok=True)
         missing = [n for n in numbers if not (output / f"{n:04d}.png").exists()]
         static = static_neighbors(scene, bpy.app.handlers, missing)
         if static:
@@ -71,9 +69,7 @@ def render(output, backend, width, height, threads, *, draft=False, cache_dir=No
             counts['rendered'] += 1
             previous = number
     if reuse_static:
-        pending = stats.with_suffix('.partial')
-        pending.write_text(json.dumps(counts), encoding='utf-8')
-        pending.replace(stats)
+        write_counts(output, counts, stats_id=stats_id)
 
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -84,9 +80,11 @@ parser.add_argument("height", type=int)
 parser.add_argument("threads", type=int)
 parser.add_argument("--draft", action="store_true")
 parser.add_argument("--reuse-static", action="store_true")
+parser.add_argument("--stats-id")
 parser.add_argument("--cache-dir", type=Path)
 parser.add_argument("--device-id")
 parser.add_argument("--frames", nargs="+", type=int)
 args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
 render(args.output.resolve(), args.backend, args.width, args.height, args.threads, draft=args.draft,
-       cache_dir=args.cache_dir, numbers=args.frames, device_id=args.device_id, reuse_static=args.reuse_static)
+       cache_dir=args.cache_dir, numbers=args.frames, device_id=args.device_id, reuse_static=args.reuse_static,
+       stats_id=args.stats_id)

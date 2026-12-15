@@ -32,6 +32,10 @@ class SelfReviewBlocked(EngineeringValidationError):
             f"F{row['start']}–{row['end']} {row['issue']}" for row in issues))
 
 
+class ReviewFormatError(EngineeringValidationError):
+    """The reply has no usable verdict. A valid block must never be retried as a pass."""
+
+
 def sheets(root, frames, *, paired, numbers=None, prefix=None, detail=False):
     """Every numbered frame is included. Crop nothing, lift only the dark reference half."""
     numbers = numbers or range(1, len(frames) + 1)
@@ -259,7 +263,7 @@ def invoke(worker, phase, prompt, images, role="白模制作员"):
         return json.loads(text)
     except ValueError as exc:
         if worker.request.get('local_batch') and phase.startswith('codex-self-review-'):
-            raise EngineeringValidationError(f'自检分段 {phase} 返回的 JSON 无效，详见 {receipt.name}') from exc
+            raise ReviewFormatError(f'自检分段 {phase} 返回的 JSON 无效，详见 {receipt.name}') from exc
         raise RuntimeError(f"{role}返回的 JSON 不完整，详见 {receipt.name}") from exc
 
 
@@ -276,8 +280,15 @@ def checked_call(worker, phase, prompt, images, validate):
             worker.accept_evidence(saved['model'])
             validate(saved['answer'])
             return saved['answer']
-    result = invoke(worker, phase, prompt, images)
-    validate(result)
+    try:
+        result = invoke(worker, phase, prompt, images)
+        validate(result)
+    except ReviewFormatError as exc:
+        # Keep the original cache key so a later transport failure in a different
+        # segment cannot cause this segment to be sent again.
+        retry = prompt + f'\n上次未收到完整自检记录。{exc}。请仅补齐本段的 JSON 和 notes，保留原有判断。'
+        result = invoke(worker, phase + '-format', retry, images)
+        validate(result)
     evidence = {k: worker.env.get(k) for k in ('codex_model', 'codex_provider', 'reasoning_effort')}
     atomic_json(checkpoint, dict(model=evidence, answer=result, digest=object_hash([key, result, evidence])))
     return result
@@ -286,6 +297,18 @@ def checked_call(worker, phase, prompt, images, validate):
 def check_notes(result):
     if not isinstance(result, dict) or not isinstance(result.get('notes'), str) or not result['notes'].strip():
         raise EngineeringValidationError('白模制作员未返回有效制作记录')
+
+
+def check_review_format(answer):
+    if not isinstance(answer, dict):
+        raise ReviewFormatError('未返回 JSON 对象')
+    # A refusal, a change request or a claim of serious defects needs the normal
+    # semantic checks. Never clear such a verdict by asking for another one.
+    if (answer.get('action') not in (None, 'pass') or 'handoffs' in answer
+            or any(answer.get(k) for k in ('changes', 'issues', 'severity'))):
+        return
+    if not answer.get('action') or not isinstance(answer.get('notes'), str) or not answer['notes'].strip():
+        raise ReviewFormatError('缺少 action 或有效制作记录')
 
 
 def compact(value):
@@ -539,12 +562,24 @@ def risk_frames(worker):
     peaks, errors, uncertain, required = [], [], [], set()
     if contacts.is_file():
         report = media.read_json(contacts)
-        for row in report.get('unresolved', []):
-            required.update(range(row['start'], row['end'] + 1))
-            peaks.append(next((n for n in report.get('peak_frames', []) if row['start'] <= n <= row['end']),
-                              (row['start'] + row['end']) // 2))
-        peaks.extend(report.get('peak_frames', []))
-        peaks.extend(report.get('focus_frames', []))
+        visibility = report.get('visibility', {})
+        offscreen = set(visibility.get('offscreen_frames', []))
+        if 'risk_frames' in visibility:
+            # Includes contacts for which the camera projection failed.
+            required.update(visibility['risk_frames'])
+        else:
+            for row in report.get('unresolved', []):
+                required.update(range(row['start'], row['end'] + 1))
+        offscreen.difference_update(required)
+        for key in ('peak_frames', 'focus_frames'):
+            peaks.extend(n for n in report.get(key, []) if n in required)
+        # A peak may be off screen while part of the same handoff remains visible.
+        for _, run in groupby(enumerate(sorted(required)), lambda item: item[1] - item[0]):
+            numbers = [n for _, n in run]
+            peaks.append(numbers[len(numbers) // 2])
+        for key in ('peak_frames', 'focus_frames'):
+            peaks.extend(n for n in report.get(key, []) if n not in offscreen)
+        peaks = list(dict.fromkeys(peaks))
     tracking = worker.root / 'motion/report.json'
     if tracking.is_file():
         uncertain.extend(row['focus'] for row in media.read_json(tracking).get('issues', [])
@@ -558,7 +593,7 @@ def risk_frames(worker):
         errors.extend(row['frame'] for row in sorted(data.get('samples', []), key=lambda item: -item['median_px'])
                       if row['median_px'] >= threshold)
         uncertain.extend(data.get('risk_frames', []))
-    return (peaks, errors, uncertain), neighbours(required, worker.count)
+    return (peaks, errors, uncertain), required
 
 
 def focus_frames(priority, numbers):
@@ -611,7 +646,7 @@ def refine(worker, phase, plan, instruction):
     if reviewing:
         scope, snapshot = review_scope(worker)
         if scope is not None:
-            scope.update(required)
+            scope.update(neighbours(required, worker.count))
     elif phase == 'codex-visual-repair':
         targeted = repair_frames(instruction, worker.count)
         if targeted:
@@ -654,6 +689,9 @@ def refine(worker, phase, plan, instruction):
                                '按同一镜头的运镜细化转向、接触、交接和停顿，动作跨段时核对两端速度及重心，避免换人或跳变。')
         if focus:
             mode += f'重点对照 F{compact(focus)} 及相邻画面。算法提示只用来定位，凭可见差异判断。'
+        if single_pass and (risks := [n for n in numbers if n in required]):
+            mode += (f'本段可能入画或无法确定的相交、脱手风险在 {frame_ranges(risks)}。'
+                     '仅以对比画面为依据。画外接触、遮挡下无法确认的现象和轻微偏差只记入 notes。')
         if phase == 'codex':
             mode += HAND_ACTIONS + ('如有明确交接，补充本段全部持物时间。可在 patch 中单独给出 handoffs 数组或同时修改 changes，'
                      '例 [{"object":"物件ID","actor":"人物ID","side":"R","start":起帧,"end":末帧}]。'
@@ -683,6 +721,8 @@ def refine(worker, phase, plan, instruction):
 {prompt_table()}"""
 
         def validate(answer):
+            if single_pass:
+                check_review_format(answer)
             check_notes(answer)
             if 'handoffs' in answer and (phase != 'codex' or answer.get('action') != 'patch'):
                 raise EngineeringValidationError('仅连续帧制作时可修改持物声明')
@@ -714,18 +754,29 @@ def refine(worker, phase, plan, instruction):
 
     # Read one snapshot in parallel. Merge in time order only after every range is valid.
     answers = [None] * len(tasks)
+    failure = None
     completed = worker.count - sum(len(numbers) for _, numbers in batches)
     with ThreadPoolExecutor(max_workers=min(2, worker.request['model_slots'])) as pool:
         jobs = {pool.submit(run, task): i for i, task in enumerate(tasks)}
         for future in as_completed(jobs):
             index = jobs[future]
-            answers[index] = future.result()
+            try:
+                answers[index] = future.result()
+            except (ValueError, RuntimeError, OSError) as exc:
+                if not single_pass:
+                    raise
+                # Other segments are already in flight. Retain their checkpoints
+                # and honour a confirmed visual block even if one call timed out.
+                failure = failure or exc
+                continue
             completed += len(batches[index][1])
             worker.progress('codex_author' if phase == 'codex' else phase.replace('-', '_'), completed, worker.count)
     issues = [issue for (_, numbers), answer in zip(batches, answers, strict=True)
-              if answer['action'] == 'block' for issue in blocking_issues(answer, numbers[0], numbers[-1])]
+              if answer and answer['action'] == 'block' for issue in blocking_issues(answer, numbers[0], numbers[-1])]
     if issues:
         raise SelfReviewBlocked(issues)
+    if failure:
+        raise failure
     notes, pending = [], set()
     for (shot, numbers), answer in zip(batches, answers, strict=True):
         if answer['action'] == 'patch':

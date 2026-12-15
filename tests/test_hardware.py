@@ -162,6 +162,30 @@ class HardwareTests(unittest.TestCase):
         for extra in (dict(width=3840, height=2160), dict(pts=[0, 1, 2]), dict(display_size=[3840, 2160])):
             self.assertGreater(hardware.estimate_bytes(cfg, order, dict(short, **extra)), size)
 
+    def test_local_preview_uses_480_long_edge_and_remote_review_stays_full_size(self):
+        order = dict(kind="prepare", artifacts=[dict(size_bytes=hardware.MIB)])
+        count = 240
+        pixels = 1920 * 1080
+        for width, height in ((1920, 1080), (1080, 1920)):
+            timeline = dict(width=width, height=height, frame_count=count, duration="10")
+            estimate = lambda **options: hardware.estimate_bytes({}, order, timeline, **options)
+            local = estimate(local_batch=True)
+            remote = estimate()
+            self.assertEqual(remote, 258 * hardware.MIB + count * 13 * pixels)
+            self.assertEqual(remote, estimate(source_ready=True, intake_ready=True, shared_output=False))
+            self.assertLess(local, remote)
+            self.assertGreater(estimate(local_batch=True, dual_role=True), local)
+            package = hardware.delivery_bytes(order, timeline)
+            self.assertEqual(local - estimate(local_batch=True, shared_output=False), package)
+            self.assertEqual(local - 3 * package, 257 * hardware.MIB + count * (7 * pixels + 6 * 480 * 270))
+
+    def test_local_package_accounts_for_both_encoded_movies_and_the_original(self):
+        order = dict(artifacts=[dict(size_bytes=100 * hardware.MIB)])
+        baseline = hardware.delivery_bytes(order, dict(frame_count=240, duration="N/A"))
+        self.assertEqual(baseline, hardware.delivery_bytes(order, dict(duration="30/3")))
+        self.assertGreaterEqual(baseline, 100 * hardware.MIB + 2 * 30_000_000 // 8 * 10)
+        self.assertGreater(hardware.delivery_bytes(order, dict(duration="1001/100")), baseline)
+
     def test_never_reuses_png_from_another_backend(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

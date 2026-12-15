@@ -149,6 +149,24 @@ class BatchTests(unittest.TestCase):
             self.assertFalse(path.exists())
             self.assertEqual(media.read_json(path.with_name("last-timeout.json"))["state"], "timed_out")
 
+    def test_publication_retry_does_not_repeat_production_or_skip_integrity_checks(self):
+        cancelled = threading.Event()
+        publish = batch.deliver
+        attempts = []
+
+        def locked(directory, target, result):
+            attempts.append(result)
+            if len(attempts) == 1:
+                raise PermissionError('输出目录被占用')
+            return publish(directory, target, result)
+
+        with patch.object(cancelled, 'wait', return_value=False), patch.object(batch, 'deliver', side_effect=locked):
+            row, = self.run_jobs(cancelled=cancelled)
+        self.process.assert_called_once()
+        self.assertEqual((row['state'], row['attempt'], len(attempts)), ('done', 2, 2))
+        self.assertIs(attempts[0], attempts[1])
+        self.assertTrue(batch.completed(Path(row['output']), attempts[0]['report']['job_id']))
+
     def test_incomplete_or_foreign_package_is_never_published(self):
         for defect in (dict(omit="meta/motion/report.json"), dict(job_id="f" * 64), dict(omit=SNAPSHOT), dict(bad_rig=True)):
             with self.subTest(defect=defect):

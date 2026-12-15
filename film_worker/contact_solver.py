@@ -28,10 +28,21 @@ def _pose(parts):
     return np.array([parts[tag].matrix_world for tag in TAGS], dtype=float)
 
 
-def _measure(shapes, pose, frame, scale):
-    return [dict(frame=frame, a=TAGS[i], b=TAGS[j], penetration_m=round(depth, 7),
-                 severe=bool(depth >= .01 * scale))
-            for (i, j), depth in contacts(shapes, pose).items() if depth > .0001 * scale]
+def _measure_frames(scene, parts, shapes, frames, scale):
+    # Evaluate Blender at every frame, including during the independent post-bake
+    # check. Only the numeric depth calculation can be shared by identical poses.
+    previous = None
+    for frame in frames:
+        scene.frame_set(frame)
+        pose = _pose(parts)
+        key = pose.tobytes()
+        if key != previous:
+            depths = contacts(shapes, pose)
+            previous = key
+        rows = [dict(frame=frame, a=TAGS[i], b=TAGS[j], penetration_m=round(depth, 7),
+                     severe=bool(depth >= .01 * scale))
+                for (i, j), depth in depths.items() if depth > .0001 * scale]
+        yield frame, pose, rows
 
 
 def _report(start, end, rows):
@@ -46,9 +57,8 @@ def audit_actor(scene, parts, start, end):
     current, subframe = scene.frame_current, scene.frame_subframe
     rows = []
     try:
-        for frame in range(start, end + 1):
-            scene.frame_set(frame)
-            rows.extend(_measure(shapes, _pose(parts), frame, scale))
+        for _, _, issues in _measure_frames(scene, parts, shapes, range(start, end + 1), scale):
+            rows.extend(issues)
         return _report(start, end, rows)
     finally:
         scene.frame_set(current, subframe=subframe)
@@ -118,10 +128,7 @@ def repair_actor(scene, parts, start, end, *, camera=None):
     before, after, changes = [], [], {}
     runs = []
     try:
-        for frame in range(start, end + 1):
-            scene.frame_set(frame)
-            pose = _pose(parts)
-            issues = _measure(shapes, pose, frame, scale)
+        for frame, pose, issues in _measure_frames(scene, parts, shapes, range(start, end + 1), scale):
             if not issues:
                 continue
             before.extend(issues)
@@ -139,9 +146,8 @@ def repair_actor(scene, parts, start, end, *, camera=None):
                     after.extend(issues)
         _bake(scene, parts, changes, start, end)
         # Verify the evaluated Blender result, not the numeric model's prediction.
-        for frame in changes:
-            scene.frame_set(frame)
-            after.extend(_measure(shapes, _pose(parts), frame, scale))
+        for _, _, issues in _measure_frames(scene, parts, shapes, changes, scale):
+            after.extend(issues)
         after.sort(key=lambda row: row["frame"])
         peak = max((np.linalg.norm(a.reshape(-1, 3), axis=1).max() for a in changes.values()), default=0.)
         return dict(actor=parts["root"].name, start=start, end=end, frames=end - start + 1,

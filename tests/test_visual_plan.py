@@ -279,6 +279,42 @@ class VisualPlanTest(unittest.TestCase):
             visual_plan.author(self.worker, 'codex-self-review', '')
         self.assertTrue(media.read_json(path)['edited'])
 
+    def test_missing_record_uses_one_local_format_retry_and_caches_it(self):
+        plan = self.paired_fixture()
+        self.worker.request['local_batch'] = True
+        media.write_json(self.stage / 'contacts.json', dict(visibility=dict(risk_frames=[3, 4], offscreen_frames=[9]),
+                         peak_frames=[9], unresolved=[dict(start=3, end=9)]))
+        ok = dict(action='pass', notes='确认 F3 至 F4 为遮挡')
+        with patch.object(visual_plan, 'invoke', side_effect=[dict(action='pass'), ok]) as model_call:
+            for _ in range(2):
+                notes = visual_plan.refine(self.worker, 'codex-self-review', plan, '')
+                self.assertIn(ok['notes'], notes[0])
+        self.assertEqual([call.args[1] for call in model_call.call_args_list], [
+            'codex-self-review-00001-00014', 'codex-self-review-00001-00014-format'])
+        self.assertIn('脱手风险在 F3 至 F4', model_call.call_args_list[0].args[2])
+        self.assertNotIn('F9', model_call.call_args_list[0].args[2])
+
+    def test_malformed_review_stops_after_one_retry(self):
+        plan = self.paired_fixture()
+        self.worker.request['local_batch'] = True
+        with (patch.object(visual_plan, 'invoke', side_effect=visual_plan.ReviewFormatError('JSON')) as model_call,
+              self.assertRaises(visual_plan.ReviewFormatError)):
+            visual_plan.refine(self.worker, 'codex-self-review', plan, '')
+        self.assertEqual(model_call.call_count, 2)
+        self.assertFalse((self.root / '.checked-pairs.json').exists())
+
+    def test_block_takes_precedence_over_another_segment_timeout(self):
+        plan = self.paired_fixture()
+        self.worker.request['local_batch'] = True
+        plan['shots'] = [dict(start=a, end=b, description='演员', camera=[dict(f=a)], tracks={'A': [dict(f=a)]})
+                         for a, b in [(1, 6), (7, 14)]]
+        blocked = dict(action='block', notes='手臂穿墙', issues=[
+            dict(start=8, end=10, source='手扶墙', difference='手臂穿入墙内', fix='移回手臂')])
+        with (patch.object(visual_plan, 'invoke', side_effect=[RuntimeError('timeout'), blocked]) as calls,
+              self.assertRaisesRegex(visual_plan.SelfReviewBlocked, '手臂穿入墙内')):
+            visual_plan.refine(self.worker, 'codex-self-review', plan, '')
+        self.assertEqual(calls.call_count, 2)
+
     def test_final_review_blocks_visible_severe_residual_and_cannot_be_record_only(self):
         self.paired_fixture(3)
         old = dict(action='record', notes='只记录剩余偏差')

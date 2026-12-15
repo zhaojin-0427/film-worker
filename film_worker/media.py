@@ -54,7 +54,7 @@ def source_dimensions(video, requested_width):
     return dw, dh, width, height
 
 
-def prepare_source(directory, source, requested_width):
+def prepare_source(directory, source, requested_width, *, overview=True):
     ready = directory / "intake"
     if ready.is_dir():
         timeline = read_json(ready / "timeline.json")
@@ -88,7 +88,8 @@ def prepare_source(directory, source, requested_width):
                "-fps_mode", "passthrough", "-start_number", "1", frames / "%04d.png")
         if len(list(frames.glob("[0-9]*.png"))) != len(pts):
             raise ValueError("源片解码后的图片数量与显示时间戳数量不同")
-        intake.overview(source, stage / "overview.jpg", video["index"], len(pts), scale_options=hdr_options)
+        if overview:
+            intake.overview(source, stage / "overview.jpg", video["index"], len(pts), scale_options=hdr_options)
         write_json(stage / "probe.json", metadata)
         write_json(stage / "timeline.json", timeline)
         os.rename(stage, ready)
@@ -214,7 +215,8 @@ def encode_images(path, timeline, size, get_image, *, preview=False):
             write(number, get_image(number))
 
 
-def encode_pair(root, source, timeline, size, read_white, white_path, comparison_path, *, gpu, threads, progress):
+def encode_pair(root, source, timeline, size, read_white, white_path, comparison_path, *, gpu, threads, progress,
+                measurements=None):
     """Decode white PNGs once. On encoder or validation failure, reuse the rendered frames."""
     pair_size = size[0], size[1] * 2
     streams = ((root / "white-silent.mp4", white_path, size),
@@ -237,9 +239,14 @@ def encode_pair(root, source, timeline, size, read_white, white_path, comparison
                     pair(n, comparison(root / "intake/frames", image, n))
                     if n % 10 == 0 or n == count:
                         progress("encode_pair", n, count)
+            validated = {}
             for silent, path, extent in streams:
                 add_audio(silent, path, timeline, source)
-                validate_encoded(path, timeline, extent)
+                measured = validate_encoded(path, timeline, extent)
+                if measurements is not None:
+                    validated[path] = (intake.digest(path), measured)
+            if measurements is not None:
+                measurements.update(validated)
             return codec
         except (av.error.FFmpegError, ValueError, KeyError) as exc:
             if codec == "libx264":
@@ -276,7 +283,8 @@ def check_audio_timing(path, duration):
 
 
 def validate_encoded(path, timeline, size, *, preview=False):
-    metadata, video, pts, base, duration, _ = intake.measure(path)
+    measurement = intake.measure(path)
+    metadata, video, pts, base, duration, _ = measurement
     source_base = Fraction(timeline["time_base"])
     if ((video["width"], video["height"]) != size or video["codec_name"] != "h264" or
         len(pts) != len(timeline["pts"]) or duration != Fraction(timeline["duration"]) or
@@ -294,6 +302,7 @@ def validate_encoded(path, timeline, size, *, preview=False):
         raise ValueError(f"编码后音轨核验失败：{path.name}")
     if tracks:
         check_audio_timing(path, timeline["duration"])
+    return measurement
 
 
 def deliver(directory, source, job_name, version, timeline, destination, progress, white_frames=None):

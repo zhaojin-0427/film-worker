@@ -25,3 +25,15 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual(saved['calls_without_usage'], 1)
             self.assertEqual(saved['seconds']['render'], 3.5)
             self.assertEqual(saved['repairs'], 1)
+
+    def test_one_round_survives_resume_and_format_retry_is_a_subset_of_calls(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            for suffix in ('', '-format'):
+                job_metrics.record(root, review_context='version-a')
+                job_metrics.record_call(root, 'codex-self-review-00001-00004' + suffix, root / 'missing.log')
+            results = job_metrics.snapshot(root)
+            self.assertEqual((results['self_review_rounds'], results['self_review_calls'],
+                              results['self_review_format_retries']), (1, 2, 1))
+            job_metrics.record(root, review_context='version-b')
+            self.assertEqual(job_metrics.snapshot(root)['self_review_rounds'], 2)

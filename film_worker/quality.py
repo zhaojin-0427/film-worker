@@ -59,8 +59,16 @@ def detect_black_frames(path, video_stream, frame_count, *, on_frame=None):
     return black
 
 
-def read_video(role, path, *, scan_black=False, on_frame=None):
-    raw, video, pts, time_base, duration, _ = intake.measure(path)
+def read_video(role, path, *, scan_black=False, on_frame=None, validated=None):
+    if validated is None:
+        measured = intake.measure(path)
+    else:
+        # A paired encode just ran FFprobe -show_frames. Reuse it only for those
+        # very bytes, then independently decode every image for black and colour checks.
+        expected, measured = validated
+        if intake.digest(path) != expected:
+            raise ValueError(f'编码核验后视频已变化，无法交付 {path.name}')
+    raw, video, pts, time_base, duration, _ = measured
     tracks = [stream for stream in raw["streams"] if stream["codec_type"] == "audio"]
     black_frames = detect_black_frames(path, video["index"], len(pts), on_frame=on_frame) if scan_black else []
     starts = [tick-pts[0] for tick in pts]
@@ -85,12 +93,13 @@ def validate_formal(record):
         raise ValueError(f"{record['role']} 未达到正式批次的横幅、分辨率、时长、帧率或编码要求")
 
 
-def media_report(path, sample_id, files, *, formal, on_frame=None):
+def media_report(path, sample_id, files, *, formal, on_frame=None, measurements=None):
     """Save three technical JSONL rows and fail if generated outputs contain black frames."""
     rows = []
     for role, file in files:
         sample = None if on_frame is None or role == "source_video" else partial(on_frame, role)
-        data = read_video(role, file, scan_black=role != "source_video" or formal, on_frame=sample)
+        data = read_video(role, file, scan_black=role != "source_video" or formal, on_frame=sample,
+                          validated=(measurements or {}).get(file))
         data.update(sample_id=sample_id, file=file.relative_to(path.parent.parent).as_posix())
         if role != "source_video" and data["audio"]:
             data["audio_target_bitrate"] = 320_000

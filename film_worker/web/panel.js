@@ -364,10 +364,56 @@ const batchStates = {queued: "排队中", running: "制作中", retry: "自动�
   reused: "已复用缓存", failed: "失败", cancelled: "已取消", interrupted: "已中断"};
 const unfinished = row => ["failed", "cancelled", "interrupted"].includes(row.state);
 
+function batchStats(row) {
+  const stats = row.stats;
+  if (stats?.schema !== 1) return [];
+  const facts = [], review = [], frames = [];
+  const positive = value => Number.isInteger(value) && value > 0;
+  if (row.state !== "reused" && Number.isFinite(row.seconds)) facts.push(`本次用时 ${elapsed(row.seconds)}`);
+  if (stats.motion_reused) facts.push("已复用动作分析");
+  if (positive(stats.repairs)) facts.push(`返修 ${stats.repairs} 次`);
+  if (positive(stats.calls)) facts.push(`视觉请求共 ${stats.calls} 次`);
+  if (positive(stats.known_tokens)) facts.push(`已记录 ${stats.known_tokens.toLocaleString("zh-CN")} Token`);
+  if (positive(stats.calls_without_usage)) facts.push(`${stats.calls_without_usage} 次未返回用量`);
+
+  if (positive(stats.self_review_rounds)) review.push(`只读自检 ${stats.self_review_rounds} 轮`);
+  if (positive(stats.self_review_calls)) review.push(`自检分段请求 ${stats.self_review_calls} 次`);
+  if (positive(stats.self_review_format_retries)) {
+    const prefix = positive(stats.self_review_calls) ? "其中" : "自检";
+    review.push(`${prefix}格式补发 ${stats.self_review_format_retries} 次`);
+  }
+  const contacts = stats.contact_frames;
+  if (positive(contacts?.risk)) {
+    const unknown = positive(contacts.unknown) ? `（其中 ${contacts.unknown} 帧无法判断是否入画）` : "";
+    review.push(`重点核对 ${contacts.risk} 帧接触风险${unknown}`);
+  }
+  if (positive(contacts?.offscreen)) review.push(`画外风险 ${contacts.offscreen} 帧（仅记录）`);
+
+  // A missing render counter leaves the default zeros in older job ledgers.
+  if (positive(stats.previews)) frames.push(`预览 ${stats.previews} 次`);
+  for (const [field, label] of [
+    ["rendered_previews", "预览实渲"], ["reused_previews", "预览复用"], ["unknown_previews", "缺少预览统计"],
+    ["rendered_final", "正式实渲"], ["reused_final", "静帧复用"], ["existing_final", "续渲沿用"],
+    ["unknown_final", "缺少正式渲染统计"],
+  ]) {
+    if (positive(stats[field])) frames.push(`${label} ${stats[field]} 帧`);
+  }
+  const phases = {motion: "动作分析", author: "制作", engineering_repair: "工程返修", visual_repair: "画面返修",
+    compile: "编译与接触修正", preview: "预览", self_review: "自检",
+    render: "正式渲染", bind: "绑定", encode: "编码", verify: "验收"};
+  const times = Object.entries(stats.seconds ?? {}).filter(([, value]) => Number.isFinite(value))
+    .map(([phase, value]) => `${phases[phase] || phase} ${elapsed(value)}`);
+  if (row.state === "reused") {
+    const hasStats = facts.length || review.length || frames.length || times.length;
+    facts.unshift(hasStats ? "沿用完整交付，以下为原制作记录" : "沿用完整交付，未取得原制作统计");
+  }
+  return [facts, review, frames, times].filter(line => line.length).map(line => line.join(" · "));
+}
+
 function showBatchItem(row) {
   const item = element("li", "batch-row");
   const heading = element("div", "job-header");
-  const title = element("strong", "", row.source.split(/[\\/]/).pop());
+  const title = element("strong", "", row.source.split(/[\\/]/).pop() || row.source);
   title.title = row.source;
   const status = element("span", "history-status", batchStates[row.state] ?? row.state);
   status.dataset.state = row.state;
@@ -389,29 +435,7 @@ function showBatchItem(row) {
   heading.append(title, actions);
   item.append(heading);
   if (row.output) item.append(element("p", "submission-path", row.output));
-  if (row.stats?.schema === 1) {
-    const stats = row.stats;
-    const facts = [];
-    if (row.state === "reused") facts.push("沿用完整交付，以下为原制作记录");
-    else if (row.seconds != null) facts.push(`总用时 ${elapsed(row.seconds)}`);
-    if (stats.motion_reused) facts.push("已复用动作分析");
-    facts.push(`预览 ${stats.previews} 次`, `预览复用 ${stats.reused_previews} 帧`);
-    if (stats.repairs) facts.push(`返修 ${stats.repairs} 次`);
-    if (stats.rendered_final != null) facts.push(`正式实渲 ${stats.rendered_final} 帧`, `静帧复用 ${stats.reused_final} 帧`);
-    if (stats.existing_final) facts.push(`续渲沿用 ${stats.existing_final} 帧`);
-    if (stats.calls) {
-      facts.push(`视觉请求 ${stats.calls} 次`);
-      if (stats.self_review_calls) facts.push(`其中自检请求 ${stats.self_review_calls} 次`);
-      const tokens = stats.known_tokens.toLocaleString("zh-CN");
-      facts.push(stats.calls_without_usage ? `已记录 ${tokens} Token，${stats.calls_without_usage} 次未返回用量` : `${tokens} Token`);
-    }
-    item.append(element("p", "batch-detail", facts.join(" · ")));
-    const phases = {motion: "动作分析", author: "制作", engineering_repair: "工程返修", visual_repair: "画面返修",
-      compile: "编译与接触修正", preview: "预览", self_review: "自检",
-      render: "正式渲染", bind: "绑定", encode: "编码", verify: "验收"};
-    const times = Object.entries(stats.seconds).map(([phase, value]) => `${phases[phase] || phase} ${elapsed(value)}`);
-    if (times.length) item.append(element("p", "batch-detail", times.join(" · ")));
-  }
+  for (const line of batchStats(row)) item.append(element("p", "batch-detail", line));
   const problem = row.error || (row.state === "retry" && row.last_error);
   if (problem) item.append(element("p", "attention", problem));
   if (row.progress) {
@@ -465,7 +489,7 @@ function showBatch(state) {
     firstLoad = false;
   }
   const review = local.running ? local.dual_role_review : savedConfig.dual_role_review;
-  const roles = review ? "白模制作员 · 独立审核员" : "白模制作员自检";
+  const roles = review ? "白模制作员只读自检 · 独立审核员" : "白模制作员只读自检";
   document.querySelector("#batch-mode").textContent = `${roles} · 自动交付`;
   document.querySelector("#batch-feedback").textContent = state.slots ? "服务节点运行中，请先暂停领单并停止节点。"
     : local.external ? "命令行批次正在运行，进度仅供查看。" : state.updating ? "工作台正在更新" : local.error || "";
@@ -516,7 +540,7 @@ function showResources(state) {
       plan.ram_mib && `内存 ${(plan.ram_mib / 1024).toFixed(1)} GiB`,
       `模型并发 ${limits.model_slots}`, `渲染并发 ${limits.render_slots}`, `传输并发 ${limits.transfer_slots}`,
       `每次渲染 ${limits.cpu_threads} 线程`, plan.scene_threads && `工程处理另用 ${plan.scene_threads} 线程`,
-      `单片预计 ${plan.disk_estimate_gib} GiB`);
+      Number.isFinite(plan.disk_estimate_gib) && `单片空间参考 ${plan.disk_estimate_gib} GiB`);
   }
   document.querySelector("#hardware-detail").textContent = details.filter(Boolean).join(" · ");
   document.querySelector("#hardware-notes").textContent = plan?.notes?.join(" · ") ?? "";

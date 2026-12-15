@@ -68,12 +68,14 @@ def verify_rendered_frame(path, size):
 
 def check_rendered_frames(folder, size, count, *, complete):
     """Only complete PNGs of the requested size can be resumed or published."""
+    checked = 0
     for number in range(1, count + 1):
         path = frame_path(folder, number)
         if not path.exists() and not complete:
             continue
         try:
             verify_rendered_frame(path, size)
+            checked += 1
         except (OSError, ValueError, SyntaxError) as exc:
             if complete:
                 raise ValueError(f"第 {number} 帧缺失、损坏或尺寸与 {size[0]}×{size[1]} 不符") from exc
@@ -81,3 +83,4 @@ def check_rendered_frames(folder, size, count, *, complete):
             path.unlink()
     if complete and sum(1 for _ in folder.glob("[0-9]*.png")) != count:
         raise ValueError("渲染目录的编号帧数与原片时间线不一致")
+    return checked

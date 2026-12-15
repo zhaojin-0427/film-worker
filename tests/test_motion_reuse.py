@@ -133,7 +133,8 @@ class MotionReuseTests(unittest.TestCase):
             worker.prepare_motion(source)
             scene.write_bytes(b'prepared scene')
             meta.write_bytes(b'meta')
-            for name in ('.author-review.json', '制作记录.md', production.draft_review.MOVIE, production.draft_review.STAMP):
+            for name in ('.author-review.json', '制作记录.md', production.draft_review.MOVIE, production.draft_review.STAMP,
+                         production.ACTOR_GEOMETRY):
                 (worker.stage / name).write_bytes(b'review evidence')
             atomic_json(worker.stage / contact_checks.REPORT, {'version': contact_checks.VERSION})
 

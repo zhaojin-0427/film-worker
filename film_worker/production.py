@@ -16,7 +16,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from . import blender_author, bundles, draft_review, hardware, media, model, model_recovery, quality, render_resume, shot_draft, visual_review
-from . import contact_checks, job_metrics, motion_cache
+from . import contact_checks, job_metrics, motion_cache, render_stats
 from .actor_guard import ACTOR_GEOMETRY
 from .engineering_checks import EngineeringValidationError
 from .progress import Progress
@@ -30,7 +30,7 @@ from .state import slot
 HERE = Path(__file__).resolve().parent
 BODY_MODEL = HERE / "assets/基础模型.blend"
 SKILL = HERE / "skills/movie-shot-workflow"
-LOCAL_REVIEW_VERSION = 1
+LOCAL_REVIEW_VERSION = contact_checks.REVIEW_VERSION
 VIDEO_SUFFIXES = {"video/mp4": ".mp4", "video/quicktime": ".mov", "video/x-matroska": ".mkv",
                   "video/webm": ".webm", "video/x-msvideo": ".avi"}
 
@@ -178,12 +178,15 @@ class Production:
             base = media.read_json(self.sources["version_manifest"])
             check_review_frame_limit(base["frame_count"])
             width = size(base["final_size"])[0]
-        timeline = media.prepare_source(self.root, source, width)
+        direct_images = os.name == 'nt' and self.request.get('local_batch')
+        timeline = media.prepare_source(self.root, source, width, overview=not direct_images)
         self.timeline = timeline
         self.count = len(timeline["pts"])
         if "disk_reserve_gib" in self.request:
             required = hardware.estimate_bytes(self.profile, self.order, timeline,
-                                               local_batch=self.request.get("local_batch", False))
+                                               local_batch=self.request.get("local_batch", False),
+                                               source_ready=True, intake_ready=True, dual_role=self.dual_role,
+                                               shared_output=self.request.get("shared_output", True))
             if shutil.disk_usage(self.root).free < required + self.request["disk_reserve_gib"] * hardware.GIB:
                 raise OSError(f"{self.count} 帧制作空间不足，需额外预留 {required / hardware.GIB:.1f} GiB")
         self.final_size = timeline["width"], timeline["height"]
@@ -286,7 +289,7 @@ class Production:
 
     def review_artifacts(self):
         # prepare_render rewrites the scene and contact report, but not this evidence.
-        names = ('.author-review.json', '制作记录.md', draft_review.MOVIE, draft_review.STAMP)
+        names = ('.author-review.json', '制作记录.md', draft_review.MOVIE, draft_review.STAMP, ACTOR_GEOMETRY)
         try:
             return {name: digest(self.stage / name) for name in names}
         except FileNotFoundError:
@@ -331,7 +334,7 @@ class Production:
             write_feedback(self.stage, images.parent, self.previous["version"], feedback["frames"])
         scene = self.stage / "scene.blend"
         meta = self.stage / "meta.jsonl"
-        saved = media.read_json(prepared) if prepared.is_file() else {}
+        saved = model_recovery.read_state(prepared)
         if restored and self.kind == "prepare" and "palette_version" not in saved:
             # restore_review already checked the versioned render tag against this exact scene.
             saved["palette_version"] = PALETTE_VERSION
@@ -348,7 +351,7 @@ class Production:
                 saved_state['draft_inputs'] = shot_draft.inputs_hash(self.stage)
                 saved_state['review_artifacts'] = self.review_artifacts()
                 if not saved_state['review_artifacts']:
-                    self.block_draft('准备渲染时缺少已核对的自检资料。')
+                    raise ValueError('准备渲染时缺少已核对的自检资料，已停止交付，可续跑。')
             atomic_json(prepared, saved_state)
 
         contacts = self.stage / contact_checks.REPORT
@@ -582,7 +585,7 @@ class Production:
             # The author has already reviewed this cut. A failed final check must
             # never send a local job back through layout and another full review.
             if self.request.get('local_batch'):
-                self.block_draft(str(exc))
+                raise ValueError(f'工程复检未通过，已停止交付。{exc}') from exc
             raise
 
     def validate_scene(self, scene, meta):
@@ -826,7 +829,8 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             if not BODY_MODEL.is_file():
                 raise RuntimeError("发布包缺少基础模型.blend，请恢复完整的执行端")
             self.progress("prepare_draft")
-            shot_draft.prepare(self.stage, source, self.root / "intake", self.timeline, BODY_MODEL)
+            shot_draft.prepare(self.stage, source, self.root / "intake", self.timeline, BODY_MODEL,
+                               references=not (os.name == 'nt' and self.request.get('local_batch')))
         if self.kind == "prepare" and self.request.get("motion_models"):
             with job_metrics.timed(self.root, 'motion'):
                 self.prepare_motion(source)
@@ -904,7 +908,7 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
         path = work.parent.parent / "codex-resume" / work.name / f"{self.root.name}.json"
         return path if path.is_file() else None
 
-    def block_draft(self, error, *, issues=(), context=None):
+    def block_draft(self, error, *, issues, context):
         (self.stage / '.author-review.json').unlink(missing_ok=True)
         atomic_json(self.root / 'quality-blocked.json', dict(context=context, issues=list(issues), error=error))
         raise ValueError(f'工单已隔离。{error}')
@@ -933,22 +937,27 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             "制作记录必须注明实际看过的帧段和无法从原片确认的偏差。"
         )
         if local:
-            review_instruction += '本轮只复核当前编码版本，禁止修改工程、镜头表或重渲。严重偏差必须给出帧段和可见依据并阻止交付。'
+            review_instruction += ('本轮只复核当前编码版本，禁止修改工程、镜头表或重渲。'
+                                   '只以原片和白模的可见差异判定。画外相交、遮挡下无法确认的接触和轻微偏差只记录。'
+                                   '严重偏差必须给出帧段和可见依据并阻止交付。')
         else:
             review_instruction += '发现偏差就修正工程或镜头表，执行端会重渲、重新编码并再次安排复查。'
         for round_number in range(1 if local else 3):
             self.progress("waiting_for_draft_blender")
             if self.kind == "prepare" and (not shot_draft.current(self.stage) or
-                                           (local and not shot_draft.compiled_contacts(self.stage))):
+                                           (local and (not (self.stage / ACTOR_GEOMETRY).is_file() or
+                                                       not shot_draft.compiled_contacts(self.stage)))):
                 with self.scene_slot():
                     self.progress("draft_compile")
                     with job_metrics.timed(self.root, 'compile'):
                         self.run_tool("compile-draft", compile_cmd, engineering=True)
             if local:
                 contacts = self.stage / contact_checks.REPORT
-                issues = media.read_json(contacts)['unresolved']
-                if issues:
-                    self.block_draft('编译修正后仍有严重接触异常。' + issues[0]['issue'], issues=issues)
+                # Geometric intersections locate frames for the single visual review.
+                # The camera and occlusion determine whether they affect the picture.
+                visibility = media.read_json(contacts).get('visibility')
+                if visibility:
+                    job_metrics.record_contacts(self.root, visibility)
             if not draft_review.current(self.stage):
                 with slot(resources, "blender", self.request["render_slots"]) as index:
                     self.progress("draft_review")
@@ -956,8 +965,7 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
                         self.run_tool("draft-review", [*review_cmd, "--report-progress",
                                       *hardware.device_args(self.request, index)], engineering=True)
                     counts = media.read_json(self.stage / draft_review.STAMP)
-                    job_metrics.record(self.root, previews=1, rendered_previews=counts.get('rendered_frames', self.count),
-                                       reused_previews=counts.get('reused_frames', 0))
+                    job_metrics.record(self.root, previews=1, **render_stats.preview_metrics(counts, self.count))
             stamp = media.read_json(self.stage / draft_review.STAMP)
             if not meta.is_file():
                 raise EngineeringValidationError("缺少自检工程的镜头信息 meta.jsonl")
@@ -966,7 +974,8 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
                 instruction += "本轮只复核当前编码版本并更新制作记录，保留工程和镜头表。"
             evidence = dict(stamp, meta=digest(meta), rules=object_hash([quality.L3_RULES, review_instruction]))
             if local:
-                evidence.update(review_version=LOCAL_REVIEW_VERSION, inputs=shot_draft.inputs_hash(self.stage),
+                evidence.update(review_version=LOCAL_REVIEW_VERSION, frame_count=self.count,
+                                inputs=shot_draft.inputs_hash(self.stage),
                                 contacts=digest(contacts), profile=object_hash(self.profile),
                                 source=self.timeline['source_sha256'])
             context = object_hash([evidence, instruction])
@@ -977,21 +986,29 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
                 blocked.unlink(missing_ok=True)
             saved = model_recovery.read_state(receipt)
             profile = saved.pop("model", None)
+            if local:
+                evidence['verdict'] = 'pass'  # Written only after every segment has passed.
             if recorded() and profile and saved == dict(evidence, record=digest(record)):
                 self.accept_evidence(profile)
                 return
             previous_record = digest(record) if local and recorded() else None
             if local:
                 receipt.unlink(missing_ok=True)
+                job_metrics.record(self.root, review_context=context)
             self.progress("codex_self_review")
             from .visual_plan import SelfReviewBlocked
             try:
                 self.run_model(f"{instruction}\n\n以下是本工单制作资料和规则。在本阶段只执行上述自检要求。\n{prompt}",
                                "codex-self-review", context_hash=context)
+            except SelfReviewBlocked as exc:
+                if not local:
+                    raise
+                self.block_draft(str(exc), issues=exc.issues, context=context)
             except EngineeringValidationError as exc:
                 if not local:
                     raise
-                self.block_draft(str(exc), issues=exc.issues if isinstance(exc, SelfReviewBlocked) else (), context=context)
+                # A malformed reply is neither a quality verdict nor a reason to redo the layout.
+                raise ValueError(f'自检记录未完成，已保留预览和有效分段，可续跑。{exc}') from exc
             if (current() and recorded() and meta.is_file() and digest(meta) == evidence["meta"]
                     and media.read_json(self.stage / draft_review.STAMP) == stamp
                     and (not local or (previous_record != digest(record) and shot_draft.inputs_hash(self.stage) == evidence['inputs']
@@ -1000,7 +1017,7 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
                 atomic_json(receipt, dict(evidence, record=digest(record), model=profile))
                 return
             if local:
-                self.block_draft('自检期间工程或对比片已变化，或缺少本次自检记录。', context=context)
+                raise ValueError('自检期间工程或对比片已变化，或缺少本次自检记录。可续跑核对当前版本。')
             job_metrics.record(self.root, repairs=1)
         raise EngineeringValidationError("当前工程缺少对应的完整对比片自检或制作记录")
 
@@ -1029,7 +1046,7 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             if frames.exists() and (not recorded.exists() or media.read_json(recorded) != tag):
                 shutil.rmtree(frames)
             atomic_json(recorded, tag)
-            check_rendered_frames(frames, target, self.count, complete=False)
+            checked = check_rendered_frames(frames, target, self.count, complete=False)
             reused = render_resume.reuse_frames(self.previous_attempts, frames, tag)
             if reused:
                 print(f"跨尝试复用 {reused}/{self.count} 张已校验的 {purpose} PNG", flush=True)
@@ -1037,7 +1054,8 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
                     str(HERE / "render_frames.py"), "--", str(frames), option, *map(str,target),
                     str(self.request["cpu_threads"]), *hardware.device_args(self.request, index))
             if self.request.get('local_batch'):
-                args.append('--reuse-static')
+                stats_id = uuid.uuid4().hex
+                args.extend(['--reuse-static', '--stats-id', stats_id])
             stage = f"render_{purpose}_{option}"
             completed = sum(media.frame_path(frames, n).is_file() for n in range(1, self.count + 1))
             self.progress(stage, completed, self.count, render_size=target)
@@ -1047,11 +1065,20 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
                                   on_frames=(lambda: on_frames(frames)) if on_frames else None)
                 elif on_frames:
                     on_frames(frames)
-                check_rendered_frames(frames, target, self.count, complete=True)
-                if self.request.get('local_batch') and purpose == 'final' and completed < self.count:
-                    stats = media.read_json(frames / '.render-stats.json')
-                    job_metrics.record(self.root, rendered_final=stats['rendered'], reused_final=stats['reused'],
-                                       existing_final=stats['existing'])
+                if checked != self.count or completed != self.count or on_frames:
+                    check_rendered_frames(frames, target, self.count, complete=True)
+                elif sum(1 for _ in frames.glob('[0-9]*.png')) != self.count:
+                    raise ValueError('渲染目录的编号帧数与原片时间线不一致')
+                if self.request.get('local_batch') and purpose == 'final':
+                    identity = object_hash(tag)
+                    if completed == self.count:
+                        if job_metrics.snapshot(self.root).get('final_tag') != identity:
+                            job_metrics.record(self.root, final_tag=identity, existing_final=completed)
+                    else:
+                        stats = render_stats.read_counts(frames, self.count, existing=completed, stats_id=stats_id)
+                        counts = (dict(rendered_final=stats['rendered'], reused_final=stats['reused'])
+                                  if stats else dict(unknown_final=self.count - completed))
+                        job_metrics.record(self.root, final_tag=identity, existing_final=completed, **counts)
                 self.progress(stage, self.count, self.count)
                 self.env["render_backend"] = option
                 return frames
@@ -1152,13 +1179,13 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             original = {} if digest(output) == digest(scene) else None
         validate_rig(result, self.count, original)
 
-    def encode_pair(self, source, size, read, white, comparison):
+    def encode_pair(self, source, size, read, white, comparison, *, measurements=None):
         self.progress("encode_pair")
         devices = self.request.get("hardware", {}).get("devices", [])
         use_gpu = self.env["render_backend"] in {"cuda", "optix"} and len(devices) == 1
         with slot(Path(self.request["resources"]), "encode", 1):
             return media.encode_pair(self.root, source, self.timeline, size, read, white, comparison, gpu=use_gpu,
-                                     threads=self.request["cpu_threads"], progress=self.progress)
+                                     threads=self.request["cpu_threads"], progress=self.progress, measurements=measurements)
 
     def audit_delivery(self, scene, meta, comparison):
         if not self.dual_role or quality.policy(self.profile) == "human_required":

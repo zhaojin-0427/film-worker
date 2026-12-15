@@ -10,15 +10,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from film_worker.actor_guard import ACTOR_GEOMETRY
 from film_worker.artifact_staging import staging_directory
+from film_worker.contact_checks import REVIEW_MOVIE as MOVIE
 from film_worker.media import (add_audio, comparison, encode_images, even, frame_path, intake,
                                read_json, rgb, signature, validate_encoded, write_json)
 from film_worker.preview_cache import read_signatures, renderer_version, valid_hashes
 from film_worker.progress import Progress
+from film_worker.render_stats import read_counts
 
 BASE = Path(__file__).resolve().parent
 
 
-MOVIE = "首版自检对比.mp4"
 STAMP = ".draft-review.json"
 REVIEW_VERSION = 4
 CACHE = '.draft-frames'
@@ -131,12 +132,13 @@ def generate(stage, source, blender, threads, backend="cpu", *, progress=None, t
                         progress(render_stage, len(reused) + done, count)
                 if child.returncode:
                     raise subprocess.CalledProcessError(child.returncode, render)
-        copied = 0
+        # The staging directory is new for each preview, so it cannot contain stale counts.
         if reuse_static and needed:
-            counts = read_json(frames / '.render-stats.json')
-            copied = counts['reused']
-            if counts != dict(rendered=len(needed) - copied, reused=copied, existing=0) or not 0 <= copied < len(needed):
-                raise ValueError('试渲帧统计与本轮请求不符')
+            counts = read_counts(frames, len(needed))
+            metrics = (dict(rendered_frames=counts['rendered'], reused_frames=len(reused) + counts['reused'])
+                       if counts else dict(unknown_frames=len(needed), reused_frames=len(reused)))
+        else:
+            metrics = dict(rendered_frames=len(needed), reused_frames=len(reused))
         if progress is not None:
             progress('encode_draft')
         silent, encoded = folder / "silent.mp4", folder / MOVIE
@@ -164,8 +166,7 @@ def generate(stage, source, blender, threads, backend="cpu", *, progress=None, t
         write_json(folder / INDEX, dict(scene=scene_hash, movie=movie_hash, settings=settings, keys=keys,
                                         png=png, pairs=pairs))
         write_json(folder / STAMP, dict(version=REVIEW_VERSION, scene=scene_hash, movie=movie_hash,
-                                        index=intake.digest(folder / INDEX), rendered_frames=len(needed) - copied,
-                                        reused_frames=len(reused) + copied, changed_frames=changed))
+                                        index=intake.digest(folder / INDEX), changed_frames=changed, **metrics))
         cache.mkdir(exist_ok=True)
         for number in needed:
             frame_path(frames, number).replace(frame_path(cache, number))

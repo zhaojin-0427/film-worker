@@ -42,8 +42,8 @@ def detect(source, probe, count, frames):
     return candidate_starts([float(score) for _, score in hits], dark_transition), ""
 
 
-def prepare(stage, source, intake, timeline, model):
-    from PIL import Image, ImageDraw, ImageOps
+def prepare(stage, source, intake, timeline, model, *, references=True):
+    from PIL import Image
     from .production_palette import PALETTE_VERSION
     from .settings import atomic_json
 
@@ -54,9 +54,23 @@ def prepare(stage, source, intake, timeline, model):
             if im.convert("L").getextrema()[1] <= 16:
                 starts.remove(2)
                 note = "片头第一帧近黑，已与后续画面一起展示。"
-    refs = stage / "镜头参考"
-    refs.mkdir(exist_ok=True)
     ranges = list(zip(starts, [v - 1 for v in starts[1:]] + [count]))
+    if references:
+        reference_sheets(stage / '镜头参考', intake, ranges)
+    context = dict(timeline=str(intake / "timeline.json"), model=str(model),
+                   palette_version=PALETTE_VERSION, candidates=starts, note=note)
+    template = dict(objects={}, shots=[dict(start=a, end=b, description="", camera=[dict(f=a)],
+                                           tracks={}) for a, b in ranges])
+    if not (stage / 'shot-plan.json').is_file():
+        atomic_json(stage / 'shot-plan.json', template)
+    atomic_json(stage / 'draft-context.json', context)
+    return starts
+
+
+def reference_sheets(refs, intake, ranges):
+    from PIL import Image, ImageDraw, ImageOps
+
+    refs.mkdir(exist_ok=True)
     for offset in range(0, len(ranges), 6):
         rows = ranges[offset:offset + 6]
         sheet = Image.new("RGB", (3 * 300, len(rows) * 184), "#181818")
@@ -79,14 +93,6 @@ def prepare(stage, source, intake, timeline, model):
         sheet.save(refs / f"{offset // 6 + 1:03d}.jpg", quality=86)
         if has_dark_frame:
             lifted.save(refs / f"{offset // 6 + 1:03d}-暗部观察.jpg", quality=86)
-    context = dict(timeline=str(intake / "timeline.json"), model=str(model),
-                   palette_version=PALETTE_VERSION, candidates=starts, note=note)
-    template = dict(objects={}, shots=[dict(start=a, end=b, description="", camera=[dict(f=a)],
-                                           tracks={}) for a, b in ranges])
-    if not (stage / 'shot-plan.json').is_file():
-        atomic_json(stage / 'shot-plan.json', template)
-    atomic_json(stage / 'draft-context.json', context)
-    return starts
 
 
 def compile_command(blender_prefix, stage):

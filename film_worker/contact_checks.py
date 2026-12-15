@@ -4,7 +4,9 @@ import json
 import math
 from itertools import groupby
 
-VERSION = 1
+VERSION = 2
+REVIEW_VERSION = 2
+REVIEW_MOVIE = '首版自检对比.mp4'
 REPORT = 'contacts.json'
 KINDS = ('body', 'support')
 MAX_HANDOFF_GAP_M = .03
@@ -167,6 +169,7 @@ def solve(scene, plan, cast, joints, cameras, timeline):
 
     report = dict(version=VERSION, frames=len(timeline['pts']), source_sha256=timeline.get('source_sha256'),
                   actors=[], verified=False)
+    all_actors = {}
     for shot in plan['shots']:
         start, end = shot['start'], shot['end']
         objects = cast[start]
@@ -177,6 +180,7 @@ def solve(scene, plan, cast, joints, cameras, timeline):
             parts = dict(limbs, root=objects[name])
             actor = parts['root'].name
             actors[actor] = parts
+            all_actors[actor] = parts
             planted[actor] = set()
             reference = capture_support(scene, parts, start, end, **options)
             body = repair_actor(scene, parts, start, end, camera=cameras[start])
@@ -235,7 +239,18 @@ def solve(scene, plan, cast, joints, cameras, timeline):
             row['body']['after'] = audit_actor(scene, actors[actor], start, end)
             support['after'] = audit_support(scene, actors[actor], start, end, **options)
         _record_cast(group, between(scene, actors, start, end) if changes else before, 'after')
-    return summarize(report)
+    return camera_report(scene, report, all_actors)
+
+
+def camera_report(scene, report, actors):
+    if __package__:
+        from .contact_visibility import classify
+    else:
+        from contact_visibility import classify
+
+    summarize(report)
+    report['visibility'] = classify(scene, report, actors)
+    return report
 
 
 def _record_cast(group, hits, phase):
@@ -284,11 +299,44 @@ def recheck(scene, path, project, timeline):
     if report.get('handoffs'):
         _measure_handoffs(scene, report['handoffs'], actors, 'after_m')
     report['verified'] = True
-    return summarize(report)
+    return camera_report(scene, report, actors)
 
 
-def check(report, count, source, *, scene=None, actors=None):
-    if (report.get('version') != VERSION or report.get('frames') != count or report.get('verified') is not True
+def _review_digest(report, evidence):
+    # The delivered scene is rigged after review. Bind the measurements taken
+    # from its unbound source to the original review, excluding later file hashes.
+    payload = [evidence, report['actors'], report.get('handoffs', []), report.get('visibility')]
+    return hashlib.sha256(json.dumps(payload, allow_nan=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def attach_review(report, path):
+    """Tie a residual measurement to the review of this exact, unprepared scene."""
+    if not report['unresolved']:
+        return
+    movie = path.parent / REVIEW_MOVIE
+    evidence = json.loads((path.parent / '.author-review.json').read_bytes())
+    expected = dict(review_version=REVIEW_VERSION, verdict='pass', frame_count=report['frames'],
+                    source=report['source_sha256'], scene=report['compiled'], contacts=checksum(path),
+                    record=checksum(path.parent / '制作记录.md'), movie=checksum(movie))
+    if not isinstance(evidence, dict) or any(evidence.get(k) != v for k, v in expected.items()):
+        raise ValueError('残余接触未对应当前工程的全片自检记录')
+    report['visual_review'] = dict(expected, measured=_review_digest(report, expected))
+
+
+def _reviewed(report, record):
+    evidence = report.get('visual_review')
+    if report['version'] != VERSION or not isinstance(evidence, dict) or record is None or not record.is_file():
+        return False
+    expected = dict(review_version=REVIEW_VERSION, verdict='pass', frame_count=report['frames'],
+                    source=report['source_sha256'], scene=report.get('compiled'), record=checksum(record))
+    expected.update(contacts=evidence.get('contacts'), movie=evidence.get('movie'))
+    return (record.stat().st_size > 0 and all(isinstance(expected[k], str) and len(expected[k]) == 64
+            for k in ('contacts', 'movie', 'scene'))
+            and evidence == dict(expected, measured=_review_digest(report, expected)))
+
+
+def check(report, count, source, *, scene=None, actors=None, record=None):
+    if (report.get('version') not in (1, VERSION) or report.get('frames') != count or report.get('verified') is not True
             or report.get('source_sha256') != source or not isinstance(report.get('actors'), list)
             or (scene is not None and report.get('prepared') != checksum(scene))):
         raise ValueError('缺少与当前工程匹配的接触复检记录')
@@ -301,14 +349,18 @@ def check(report, count, source, *, scene=None, actors=None):
             raise ValueError('接触检测帧段无效')
         for key in KINDS:
             result = actor[key]['after']
-            if (result['frames'] != end - start + 1 or result['severe_frames'] != 0
+            rows = result['contacts']
+            if (result['frames'] != end - start + 1
+                    or result['severe_frames'] != len({c['frame'] for c in rows if c['severe']})
                     or not math.isfinite(result['max_penetration_m']) or result['max_penetration_m'] < 0
-                    or any(c['severe'] or not start <= c['frame'] <= end or not math.isfinite(c['penetration_m'])
-                           for c in result['contacts'])):
-                raise ValueError(f"{actor['name']} 仍有严重穿模或接触复检不完整")
+                    or any(type(c['severe']) is not bool or not start <= c['frame'] <= end
+                           or not math.isfinite(c['penetration_m']) or c['penetration_m'] < 0 for c in rows)):
+                raise ValueError(f"{actor['name']} 接触复检不完整")
     summarized = summarize(dict(report))
-    if report.get('unresolved') != [] or summarized['unresolved'] or report.get('summary') != summarized['summary']:
+    if report.get('unresolved') != summarized['unresolved'] or report.get('summary') != summarized['summary']:
         raise ValueError('接触检测未通过或汇总不符')
+    if summarized['unresolved'] and not _reviewed(report, record):
+        raise ValueError('接触检测未通过，穿模或脱手风险缺少匹配的全片自检记录')
     return report['summary']
 
 
@@ -316,9 +368,12 @@ def delivery_contacts(folder, index, entries, rig):
     if index.get('schema_version') in (1, 2) and 'contact_version' not in index:
         return None  # Historical packages predate the contact pass.
     path = 'meta/' + REPORT
-    if index.get('contact_version') != VERSION or path not in entries:
+    if index.get('contact_version') not in (1, VERSION) or path not in entries:
         raise ValueError('交付包缺少接触检测报告')
     report = json.loads((folder / path).read_bytes())
-    if report.get('rigged') != checksum(folder / 'model_3d/scene.blend'):
+    if report.get('version') != index['contact_version'] or report.get('rigged') != checksum(folder / 'model_3d/scene.blend'):
         raise ValueError('接触报告未对应交付工程')
-    return check(report, index['frame_count'], index['source_sha256'], actors=[a['name'] for a in rig['actors']])
+    if report.get('unresolved') and 'meta/制作记录.md' not in entries:
+        raise ValueError('接触报告缺少对应的制作记录')
+    return check(report, index['frame_count'], index['source_sha256'], actors=[a['name'] for a in rig['actors']],
+                 record=folder / 'meta/制作记录.md')

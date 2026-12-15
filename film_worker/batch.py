@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import zipfile
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from pathlib import Path
@@ -56,7 +57,10 @@ class LocalProduction(Production):
             raise ValueError("制作途中原片已更改，停止交付")
         size = self.final_size
         contacts = media.read_json(self.stage / contact_checks.REPORT)
-        contact_checks.check(contacts, self.count, self.timeline['source_sha256'], scene=scene)
+        contact_checks.check(contacts, self.count, self.timeline['source_sha256'], scene=scene,
+                             record=self.stage / '制作记录.md')
+        if not (self.stage / ACTOR_GEOMETRY).is_file():
+            raise ValueError('本地工程缺少 L3 人物快照，无法核验交付骨架')
         with job_metrics.timed(self.root, 'render'):
             frames = self.render(scene, size, "final")
         source = self.root / ("source" + source.suffix.lower())
@@ -73,13 +77,14 @@ class LocalProduction(Production):
             atomic_json(stage / 'meta' / contact_checks.REPORT, contacts)
             palette = PaletteAudit(stage / "meta/palette.json")
             read = lambda n: palette.png(n, media.rgb(media.frame_path(frames, n)))
+            measurements = {}
             with job_metrics.timed(self.root, 'encode'):
-                codec = self.encode_pair(original, size, read, white, comparison)
+                codec = self.encode_pair(original, size, read, white, comparison, measurements=measurements)
             self.progress("verify_technical")
             with job_metrics.timed(self.root, 'verify'):
                 quality.media_report(stage / "meta/video-technical.jsonl", self.order["job_id"],
                                      [("source_video", original), ("white_video", white), ("comparison_video", comparison)],
-                                     formal=False, on_frame=palette.video)
+                                     formal=False, on_frame=palette.video, measurements=measurements)
             palette.finish()
             approved = self.audit_delivery(scene, meta, comparison)
             shutil.copyfile(scene.parent / ACTOR_GEOMETRY, stage / SNAPSHOT)
@@ -101,17 +106,40 @@ class LocalProduction(Production):
             return dict(report=report, sha256=digest(archive))
 
 
-def discover(inputs):
-    files = []
-    for item in inputs:
-        if item.is_dir():
-            files.extend(p for p in sorted(item.iterdir()) if p.is_file() and p.suffix.lower() in VIDEO_SUFFIXES.values())
+def discover(inputs, *, errors=None):
+    """Return files in input order. A batch also keeps failed paths as retryable panel rows."""
+    files = {}
+
+    def failed(path, exc):
+        message = f"无法扫描输入 {path}，{exc}"[:1024]
+        if errors is None:
+            logging.warning('%s', message)
         else:
-            files.append(item)
-    return list(dict.fromkeys(p.resolve() for p in files))
+            files.setdefault(path.absolute(), message)
+
+    for item in inputs:
+        entries = []
+        try:
+            if not item.is_dir():
+                files[item.resolve()] = None
+                continue
+            entries.extend(item.iterdir())
+        except (OSError, RuntimeError) as exc:
+            failed(item, exc)
+        # An interrupted directory listing can still yield usable files before the error.
+        for path in sorted(entries):
+            try:
+                if path.suffix.lower() in VIDEO_SUFFIXES.values() and path.is_file():
+                    files[path.resolve()] = None
+            except (OSError, RuntimeError) as exc:
+                failed(path, exc)
+    if errors is not None:
+        errors.update((path, message) for path, message in files.items() if message)
+    return list(files)
 
 
 def job_request(source, root, config, tools, plan, versions):
+    from .motion_pose import MODELS
     from .production_palette import PALETTE_VERSION
 
     kind = next((mime for mime, suffix in VIDEO_SUFFIXES.items() if suffix == source.suffix.lower()), None)
@@ -119,11 +147,13 @@ def job_request(source, root, config, tools, plan, versions):
         raise ValueError(f"不支持或找不到视频 {source.name}")
     sha = digest(source)
     profile = settings.production_settings(config, versions, {})
-    review = {field: config[field] for field in settings.REVIEW_FIELDS}
+    # Local comparisons use fixed encoding settings. Only remote JPEGs use review_clarity.
+    review = dict(dual_role_review=config["dual_role_review"])
     models = config.get("motion_models") or os.getenv("FILM_WORKER_MOTION_MODELS")
     if not models:
         raise ValueError("请指定动作模型目录（--models），本地批量制作需要姿态分析")
-    key = object_hash([sha, profile, review, plan["backend"], models, "local-11-v2", PALETTE_VERSION,
+    # The inference loader verifies these exact weight digests regardless of installation path.
+    key = object_hash([sha, profile, review, plan["backend"], MODELS, "local-11-v2", PALETTE_VERSION,
                        contact_checks.VERSION])
     order = dict(kind="prepare", job_id=key, target_version=1, artifacts=[dict(
         role="source_video", media_type=kind, sha256=sha, size_bytes=source.stat().st_size)])
@@ -134,16 +164,14 @@ def job_request(source, root, config, tools, plan, versions):
                 disk_reserve_gib=config["disk_reserve_gib"], **plan["limits"])
 
 
-def job_disk_bytes(directory, request):
-    profile = request["production"]
-    order = request["assignment"]["input_manifest"]
+def job_timeline(directory, request):
     cached = directory / "intake/timeline.json"
     if cached.is_file():
-        timeline = media.read_json(cached)
+        return media.read_json(cached)
     elif probe := request["tools"].get("ffprobe"):
         # Count packets without decoding frames, including containers with no declared frame count.
         command = [probe, "-v", "error", "-select_streams", "V:0", "-count_packets", "-show_entries",
-                   "stream=width,height,sample_aspect_ratio,nb_frames,nb_read_packets:stream_side_data=rotation",
+                   "stream=width,height,sample_aspect_ratio,nb_frames,nb_read_packets,duration:stream_side_data=rotation",
                    "-of", "json", request["paths"]["source_video"]]
         try:
             result = subprocess.run(command, capture_output=True, check=True, timeout=30, creationflags=hardware.NO_WINDOW)
@@ -159,11 +187,32 @@ def job_disk_bytes(directory, request):
                     default=0)
         if not count:
             raise ValueError("无法读取视频帧数")
-        dw, dh, width, height = media.source_dimensions(video, profile["final_width"])
-        timeline = dict(frame_count=count, display_size=[round(dw), round(dh)], width=width, height=height)
-    else:
+        dw, dh, width, height = media.source_dimensions(video, request["production"]["final_width"])
+        return dict(frame_count=count, display_size=[round(dw), round(dh)], width=width, height=height,
+                    duration=video.get("duration", 0))
+    return {}
+
+
+def job_disk_bytes(directory, request, timeline=None):
+    if timeline is None:
+        timeline = job_timeline(directory, request)
+    if not timeline:
         return request["hardware"]["disk_estimate_bytes"]
-    return hardware.estimate_bytes(profile, order, timeline, local_batch=True)
+    order = request["assignment"]["input_manifest"]
+    source = directory / ("source" + Path(request["paths"]["source_video"]).suffix.lower())
+    # Size is sufficient for budgeting. Production still verifies the actual source hash.
+    copied = source.is_file() and source.stat().st_size == order["artifacts"][0]["size_bytes"]
+    return hardware.estimate_bytes(request["production"], order, timeline, local_batch=True,
+                                   source_ready=copied, intake_ready="pts" in timeline,
+                                   shared_output=request.get("shared_output", True),
+                                   dual_role=request["review_settings"]["dual_role_review"])
+
+
+def output_volume(root, output):
+    """Find the destination volume without creating an empty output directory on failure."""
+    while not output.exists() and output != output.parent:
+        output = output.parent
+    return root if root.stat().st_dev == output.stat().st_dev else output
 
 
 def execute(directory, request, cancelled):
@@ -195,45 +244,58 @@ def execute(directory, request, cancelled):
 
 def deliver(directory, dest, result):
     dest.parent.mkdir(parents=True, exist_ok=True)
+    request = media.read_json(directory / "request.json")
+    # Local ZIPs use ZIP_STORED. Recheck the actual size before copying and unpacking.
+    package = directory / "out/delivery.zip"
+    required = 2 * package.stat().st_size + request.get("disk_reserve_gib", 0) * hardware.GIB
+    if shutil.disk_usage(dest.parent).free < required:
+        raise ValueError(f"交付磁盘空间不足，复制和解压后无法保留预设空间 {dest.parent}")
     with staging_directory(dest.parent, prefix=".delivery-") as staging:
         temp = staging / "ready"
         temp.mkdir()
         archive = temp / "delivery.zip"
-        shutil.copyfile(directory / "out/delivery.zip", archive)
+        shutil.copyfile(package, archive)
         if digest(archive) != result["sha256"]:
             raise ValueError("交付包摘要不一致")
-        bundles.extract(archive, temp / "files", indexed=True)
+        index = bundles.extract(archive, temp / "files", indexed=True)
+        key = request["assignment"]["input_manifest"]["job_id"]
+        # The archive and every expanded file have just been hashed here and
+        # by indexed extraction. Only a later reuse needs to read them all again.
+        validate_package(temp, key, result, index)
         atomic_json(temp / "receipt.json", result)
-        key = media.read_json(directory / "request.json")["assignment"]["input_manifest"]["job_id"]
-        completed(temp, key)
         # Publish a complete directory in one same-volume rename.
         temp.replace(dest)
 
 
-def completed(path, key):
+def validate_package(path, key, receipt, index):
     from .palette_check import delivery_palette
     from .rig_checks import delivery_rig
 
-    if not path.exists():
-        return False
-    receipt = media.read_json(path / "receipt.json")
-    index_path = path / "files/index.json"
-    with zipfile.ZipFile(path / "delivery.zip") as archive:
-        original = archive.read("index.json")
-    index = json.loads(original)
+    index = dict(index)
     files = index.pop("files")
     entries = {row["path"] for row in files}
     required = {"model_3d/scene.blend", "white_model/white.mp4", "comparison/comparison.mp4", "meta/rig.json",
                 "meta/video-technical.jsonl", "meta/motion/report.json", "meta/timeline.json"}
     if (receipt["report"] != index or index["type"] != "local_batch" or index["job_id"] != key
-            or index_path.read_bytes() != original
-            or digest(path / "delivery.zip") != receipt["sha256"]
-            or len(entries) != len(files) or not required <= entries
-            or any(digest(path / "files" / bundles.safe_path(row["path"])) != row["sha256"] for row in files)):
+            or len(entries) != len(files) or not required <= entries):
         raise ValueError(f"已有交付内容发生变化，保留原文件 {path}")
     rig = delivery_rig(path / "files", index, entries)
     contact_checks.delivery_contacts(path / 'files', index, entries, rig)
     delivery_palette(path / "files", index, entries)
+
+
+def completed(path, key):
+    if not path.exists():
+        return False
+    receipt = media.read_json(path / "receipt.json")
+    with zipfile.ZipFile(path / "delivery.zip") as archive:
+        original = archive.read("index.json")
+    index = json.loads(original)
+    if ((path / "files/index.json").read_bytes() != original
+            or digest(path / "delivery.zip") != receipt["sha256"]
+            or any(digest(path / "files" / bundles.safe_path(row["path"])) != row["sha256"] for row in index['files'])):
+        raise ValueError(f"已有交付内容发生变化，保留原文件 {path}")
+    validate_package(path, key, receipt, index)
     return True
 
 
@@ -241,12 +303,40 @@ def run_batch(root, config, inputs, output, retries=1, *, cancelled=None, notify
     root = root.resolve()
     output = output.resolve()
     cancelled = cancelled or threading.Event()
-    sources = discover(inputs)
+    scan_errors = {}
+    sources = discover(inputs, errors=scan_errors)
     if not sources:
         raise ValueError("输入目录中没有支持的视频")
+    batch = root / "batch"
+    batch.mkdir(parents=True, exist_ok=True)
+    rows = [dict(source=str(p), state='failed', error=scan_errors[p]) if p in scan_errors
+            else dict(source=str(p), state='queued') for p in sources]
+    lock = threading.Lock()
+    plan, versions = None, {}
+
+    def change(row=None, **updates):
+        with lock:
+            if row is not None:
+                row.update(updates)
+            summary = dict(hardware=plan, items=rows, output=str(output), versions=versions,
+                           dual_role_review=config["dual_role_review"])
+            try:
+                atomic_json(batch / "latest.json", summary)
+                if notify:
+                    notify(summary)
+                else:
+                    changed = [row] if row is not None else (r for r in rows if r['state'] == 'failed')
+                    for item in changed:
+                        print(json.dumps(item, ensure_ascii=False), flush=True)
+            except Exception:
+                logging.exception("批量任务状态发布失败，继续处理其他工单")
+
+    if scan_errors:
+        change()
+        if len(scan_errors) == len(sources):
+            return 1
     tools = settings.resolve_tools(config)
     versions = settings.inspect_tools(tools)
-    root.mkdir(parents=True, exist_ok=True)
     cfg, plan = hardware.configure(config, tools, root)
     scene_threads = hardware.scene_threads(cfg, plan)
     if scene_threads:
@@ -254,49 +344,34 @@ def run_batch(root, config, inputs, output, retries=1, *, cancelled=None, notify
         per_render = max(1, (plan['logical_cpus'] - scene_threads - 1) // cfg['render_slots'])
         cfg['cpu_threads'] = plan['limits']['cpu_threads'] = min(cfg['cpu_threads'], per_render)
     cfg.update({k: v for k, v in model.production_profile(cfg, "白模制作员").items() if k in settings.MODEL_FIELDS})
-    batch = root / "batch"
-    batch.mkdir(parents=True, exist_ok=True)
-    rows = [{"source": str(p), "state": "queued"} for p in sources]
-    lock = threading.Lock()
     capacity = threading.Condition()
     minimum_free = cfg["disk_reserve_gib"] * hardware.GIB
-    active_bytes = 0
+    destination = output_volume(root, output)
+    active_bytes = Counter()
 
     @contextmanager
     def reserve_disk(required):
-        nonlocal active_bytes
         with capacity:
             while True:
                 if cancelled.is_set():
                     raise InterruptedError("已停止批量制作，保留断点")
-                free = shutil.disk_usage(root).free
-                if free >= minimum_free + active_bytes + required:
-                    active_bytes += required
+                for volume, size in required.items():
+                    free = shutil.disk_usage(volume).free
+                    if free < minimum_free + active_bytes[volume] + size:
+                        if not active_bytes[volume]:
+                            raise ValueError(f"磁盘空间不足 {volume}，剩余 {free / hardware.GIB:.2f} GiB，"
+                                             f"本单预计用量 {size / hardware.GIB:.2f} GiB，须另预留 {cfg['disk_reserve_gib']} GiB")
+                        break
+                else:
+                    active_bytes.update(required)
                     break
-                if not active_bytes:
-                    raise ValueError(f"磁盘空间不足，剩余 {free / hardware.GIB:.2f} GiB，"
-                                     f"本单预计用量 {required / hardware.GIB:.2f} GiB，须另预留 {cfg['disk_reserve_gib']} GiB")
                 capacity.wait(.25)
         try:
             yield
         finally:
             with capacity:
-                active_bytes -= required
+                active_bytes.subtract(required)
                 capacity.notify_all()
-
-    def change(row, **updates):
-        with lock:
-            row.update(updates)
-            summary = dict(hardware=plan, items=rows, output=str(output), versions=versions,
-                           dual_role_review=cfg["dual_role_review"])
-            try:
-                atomic_json(batch / "latest.json", summary)
-                if notify:
-                    notify(summary)
-                else:
-                    print(json.dumps(row, ensure_ascii=False), flush=True)
-            except Exception:
-                logging.exception("批量任务状态发布失败，继续处理其他工单")
 
     def process(source, row):
         start = time.monotonic()
@@ -305,7 +380,9 @@ def run_batch(root, config, inputs, output, retries=1, *, cancelled=None, notify
             if cancelled.is_set():
                 return change(row, state="cancelled")
             request = job_request(source, root, cfg, tools, plan, versions)
-            key = request["assignment"]["input_manifest"]["job_id"]
+            request["shared_output"] = destination == root
+            order = request["assignment"]["input_manifest"]
+            key = order["job_id"]
             directory = batch / key[:20]
             target = output / f"{source.stem[:48]}-{key[:12]}"
             with slot(directory, "local", 1, cancelled):
@@ -316,13 +393,22 @@ def run_batch(root, config, inputs, output, retries=1, *, cancelled=None, notify
                     checkpoint = folder / "state.json"
                     if model_recovery.read_state(checkpoint).get("state") == "timed_out":
                         checkpoint.replace(folder / "last-timeout.json")
+                result = None
                 for attempt in range(1, retries + 2):
                     if cancelled.is_set():
                         return change(row, state="cancelled")
                     try:
-                        with reserve_disk(job_disk_bytes(directory, request)):
+                        if result is None:
+                            timeline = job_timeline(directory, request)
+                            required = {root: job_disk_bytes(directory, request, timeline)}
+                            if destination != root:
+                                required[destination] = 2 * hardware.delivery_bytes(order, timeline)
+                        else:
+                            required = {destination: 2 * (directory / "out/delivery.zip").stat().st_size}
+                        with reserve_disk(required):
                             change(row, state="running", directory=str(directory), attempt=attempt)
-                            result = execute(directory, request, cancelled)
+                            if result is None:
+                                result = execute(directory, request, cancelled)
                             deliver(directory, target, result)
                     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                         if attempt > retries or cancelled.is_set():
@@ -338,7 +424,7 @@ def run_batch(root, config, inputs, output, retries=1, *, cancelled=None, notify
                    seconds=round(time.monotonic() - start, 2), stats=stats)
 
     with ThreadPoolExecutor(max_workers=cfg["slots"]) as pool:
-        futures = [pool.submit(process, source, row) for source, row in zip(sources, rows)]
+        futures = [pool.submit(process, source, row) for source, row in zip(sources, rows) if source not in scan_errors]
         try:
             for future in as_completed(futures):
                 future.result()

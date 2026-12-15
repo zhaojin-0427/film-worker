@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+import math
 import os
 import platform
 import re
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from fractions import Fraction
 from pathlib import Path
 
 from . import blender_author
@@ -126,7 +128,21 @@ def probe(blender, requested="auto"):
     return "cpu", [], notes
 
 
-def estimate_bytes(config, order=None, timeline=None, *, local_batch=False):
+def delivery_bytes(order, timeline):
+    """One local delivery, including the original, both 30 Mbps videos, rig and evidence."""
+    try:
+        duration = Fraction(timeline.get("duration", 0))
+    except (TypeError, ValueError, ZeroDivisionError):  # ffprobe can report N/A before intake.
+        duration = 0
+    if duration <= 0:
+        count = len(timeline.get("pts", [])) or timeline.get("frame_count") or 120
+        duration = Fraction(count, 24)
+    inputs = sum(item["size_bytes"] for item in order.get("artifacts", []))
+    return inputs + math.ceil(duration * 8 * MIB) + 64 * MIB
+
+
+def estimate_bytes(config, order=None, timeline=None, *, local_batch=False, source_ready=False,
+                   intake_ready=False, shared_output=True, dual_role=False):
     """Working space excluding the operator's free-space reserve, refined at intake."""
     order, timeline = order or {}, timeline or {}
     width = timeline.get("width") or (order.get("profile") or {}).get("final_width") or config.get("final_width", 1920)
@@ -136,12 +152,26 @@ def estimate_bytes(config, order=None, timeline=None, *, local_batch=False):
         display = (display["width"], display["height"])
     count = len(timeline.get("pts", [])) or timeline.get("frame_count") or 120
     source_pixels = display[0] * display[1]
+    inputs = sum(item["size_bytes"] for item in order.get("artifacts", []))
+    if local_batch:
+        # The draft PNG cache and comparison movie use a 480-pixel long edge.
+        scale = min(Fraction(1), Fraction(480, max(width, height)))
+        preview_w, preview_h = (max(2, 2 * round(axis * scale / 2)) for axis in (width, height))
+        preview = preview_w * preview_h
+        frame_bytes = 4 * width * height + 6 * preview
+        if dual_role:  # Independent preview and sampled JPEGs from the final comparison.
+            frame_bytes += 4 * preview + width * height
+        if not intake_ready:
+            frame_bytes += 3 * source_pixels
+        # Staging + ZIP peak at two copies. After staging is removed the output
+        # retains its own ZIP and unpacked files alongside the worker's ZIP.
+        packages = (3 if shared_output else 2) * delivery_bytes(order, timeline)
+        return 256 * MIB + (0 if source_ready else inputs) + count * frame_bytes + packages
     review_pixels = min(width * height, 1920 * 1080)
-    final = local_batch or order.get("kind") == "finalize" or not order
+    final = order.get("kind") == "finalize" or not order
     render_pixels = width * height if final and order.get("export_quality") != "1080p" else review_pixels
     # RGB source, rendered PNGs, staging copies, paired JPEGs and packaging.
     frame_bytes = 3 * source_pixels + 4 * render_pixels + 6 * review_pixels
-    inputs = sum(item["size_bytes"] for item in order.get("artifacts", []))
     return 256 * MIB + 2 * inputs + count * frame_bytes
 
 

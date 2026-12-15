@@ -12,6 +12,7 @@ LIMBS = tuple(f"{part}.{side}" for chain in (("thigh", "shin"), ("upper_arm", "f
 TAGS = LIMBS + ("torso", "head")
 PAIRS = tuple((i, j) for i, j in itertools.combinations(range(len(TAGS)), 2)
               if i < 8 and i // 2 != j // 2 and not (j == 8 and i % 2 == 0))
+_PAIR_INDICES = np.array(PAIRS).T
 
 
 def _directions(vectors):
@@ -80,17 +81,29 @@ def _separation(shapes, poses, i, j):
     return depth.reshape(len(poses), -1), axes[0]
 
 
+def _overlapping(bounds, margin, pairs):
+    if pairs is PAIRS:
+        # Filter all body pairs in one pass, retaining the original constraint order.
+        lo, hi = np.asarray(bounds).transpose(1, 0, 2)
+        i, j = _PAIR_INDICES
+        apart = (lo[i] > hi[j] + margin) | (lo[j] > hi[i] + margin)
+        yield from itertools.compress(pairs, ~apart.any(axis=1))
+        return
+    for i, j in pairs:
+        lo, hi = bounds[i]
+        low, high = bounds[j]
+        if (lo > high + margin).any() or (low > hi + margin).any():
+            continue
+        yield i, j
+
+
 def contacts(shapes, pose, margin=0.0, pairs=PAIRS):
     bounds = []
     for shape, matrix in zip(shapes, pose):
         v = shape.vertices @ matrix[:3, :3].T + matrix[:3, 3]
         bounds.append((v.min(axis=0), v.max(axis=0)))
     result = {}
-    for i, j in pairs:
-        lo, hi = bounds[i]
-        low, high = bounds[j]
-        if (lo > high + margin).any() or (low > hi + margin).any():
-            continue
+    for i, j in _overlapping(bounds, margin, pairs):
         depth = float(_separation(shapes, pose[None], i, j)[0].min())
         if depth > -margin:
             result[i, j] = depth
@@ -125,20 +138,50 @@ _STEP = 1e-4
 _OFFSETS = np.vstack((np.zeros(24), np.eye(24), -np.eye(24))) * _STEP
 
 
-def _weights(shapes, base, eye):
-    # Penalise changes in projected knee/elbow and endpoint positions most.
-    # A rotation toward the camera remains inexpensive unless it foreshortens
-    # the limb. Use each point's ray, including for off-centre performers.
+def _pair_offsets(i, j):
+    # In moved(), only a limb and its parent can move that limb's mesh. The
+    # torso and head are fixed. All other perturbations repeat the centre row.
+    joints = sorted({joint for limb in (i, j) if limb < 8 for joint in (limb - limb % 2, limb)})
+    columns = (3 * np.array(joints)[:, None] + np.arange(3)).ravel()
+    return columns, np.r_[0, columns + 1, columns + 25]
+
+
+_PAIR_OFFSETS = {pair: _pair_offsets(*pair) for pair in PAIRS}
+
+
+def _linearize(shapes, batch, i, j, margin):
+    columns, rows = _PAIR_OFFSETS[i, j]
+    distance, axes = _separation(shapes, batch[rows], i, j)
+    valid = np.isfinite(distance).all(axis=0)
+    d = distance[0, valid] + margin
+    split = 1 + len(columns)
+    g = np.zeros((len(d), 24))
+    g[:, columns] = (distance[1:split, valid] - distance[split:, valid]).T / (2 * _STEP)
+    return d, g, axes, valid
+
+
+def _landmarks(shapes, base):
+    # World points and their derivatives stay valid while only the camera moves.
     batch = moved(base, _OFFSETS)
-    weight = np.eye(24)
+    landmarks = []
     for i in range(1, 8, 2):
         vertices = shapes[i].vertices
         center = vertices.mean(axis=0)
         tip = vertices[(vertices - center) @ center > 0].mean(axis=0)
         points = _points(batch[:, i], np.array([np.zeros(3), tip]))
-        ray = points[0] - eye if eye is not None else np.zeros((2, 3))
-        ray /= np.maximum(np.linalg.norm(ray, axis=1, keepdims=True), 1e-8)
         jac = (points[1:25] - points[25:]) / (2 * _STEP * np.linalg.norm(tip))
+        landmarks.append((i, points[0], jac))
+    return landmarks
+
+
+def _weights(landmarks, eye):
+    # Penalise changes in projected knee/elbow and endpoint positions most.
+    # A rotation toward the camera remains inexpensive unless it foreshortens
+    # the limb. Use each point's ray, including for off-centre performers.
+    weight = np.eye(24)
+    for i, points, jac in landmarks:
+        ray = points - eye if eye is not None else np.zeros((2, 3))
+        ray /= np.maximum(np.linalg.norm(ray, axis=1, keepdims=True), 1e-8)
         screen = jac - ray * np.sum(jac * ray, axis=-1, keepdims=True)
         weight += 2 * screen[:, 0] @ screen[:, 0].T + 8 * screen[:, 1] @ screen[:, 1].T
         if i < 4:
@@ -162,10 +205,7 @@ def _project(shapes, base, mobility, scale, initial, pairs=PAIRS, limit_deg=32):
             break
         constraints = []
         for i, j in active:
-            distance, axes = _separation(shapes, batch, i, j)
-            valid = np.isfinite(distance).all(axis=0)
-            d = distance[0, valid] + margin
-            g = (distance[1:25, valid] - distance[25:, valid]).T / (2 * _STEP)
+            d, g, axes, valid = _linearize(shapes, batch, i, j, margin)
             response = g @ mobility
             # When a joint reaches its angular limit, project the remaining
             # correction tangent to that limit, freeing the other joints.
@@ -243,15 +283,14 @@ def _leg_angles(shapes, base, mobility, scale, active):
     return best
 
 
-def _candidates(shapes, base, mobility, scale, previous):
-    active = contacts(shapes, base)
+def _fixed_candidates(shapes, base, mobility, scale, active):
     legs = _leg_angles(shapes, base, mobility, scale, active)
-    yield _project(shapes, base, mobility, scale, legs)
+    options = [_project(shapes, base, mobility, scale, legs)]
     # Only explore alternative elbow placements on multi-contact or deeply
     # penetrating frames. Ordinary slight contacts need one projection.
     arms = [d for (i, j), d in active.items() if i >= 4]
     if not arms or (len(arms) == 1 and arms[0] < .06 * scale):
-        return
+        return options, None
     up = base[8, :3, 2]
     for sign in (1, -1):
         seed = legs.copy().reshape(8, 3)
@@ -259,15 +298,16 @@ def _candidates(shapes, base, mobility, scale, previous):
             bone = base[i + 1, :3, 3] - base[i, :3, 3]
             seed[i] = np.cross(bone, up) * (1.4 * sign / scale)
             sign = -sign
-        yield _project(shapes, base, mobility, scale, seed.ravel())
+        options.append(_project(shapes, base, mobility, scale, seed.ravel()))
         for i in (4, 6):
             seed = legs.copy().reshape(8, 3)
             seed[i] = sign * up * .4
-            yield _project(shapes, base, mobility, scale, seed.ravel())
-    for old in previous:
-        seed = legs.copy().reshape(8, 3)
-        seed[4:] = .82 * old.reshape(-1, 3)[4:] @ base[8, :3, :3].T
-        yield _project(shapes, base, mobility, scale, seed.ravel())
+            options.append(_project(shapes, base, mobility, scale, seed.ravel()))
+    return options, legs
+
+
+def _errors(shapes, base, angles):
+    return [sum(contacts(shapes, pose).values()) for pose in moved(base, angles)]
 
 
 def solve_run(shapes, samples, scale):
@@ -275,14 +315,39 @@ def solve_run(shapes, samples, scale):
     costs = np.zeros(1)
     prior = np.zeros((1, 24))
     path = []
+    last_pose = last_sample = None
     for base, eye in samples:
-        weight = _weights(shapes, base, eye)
-        mobility = np.linalg.inv(weight)
-        previous = prior[np.argsort(costs)[:2]] if path else ()
-        options = list(_candidates(shapes, base, mobility, scale, previous))
-        # Include the authored pose so an unsolvable contact is never made worse.
-        angles = np.stack([*options, np.zeros(24)])
-        errors = [sum(contacts(shapes, pose).values()) for pose in moved(base, angles)]
+        pose = base.tobytes()
+        sample = (pose, None if eye is None else np.asarray(eye, dtype=float).tobytes())
+        if pose != last_pose:
+            active = contacts(shapes, base)
+            landmarks = _landmarks(shapes, base)
+            last_pose = pose
+        if sample != last_sample:
+            weight = _weights(landmarks, eye)
+            mobility = np.linalg.inv(weight)
+            options, legs = _fixed_candidates(shapes, base, mobility, scale, active)
+            # The authored pose remains the last option, including on ties.
+            fixed = np.stack([*options, np.zeros(24)])
+            fixed_errors = _errors(shapes, base, fixed)
+            history = None
+            last_sample = sample
+
+        # The two best preceding arm placements can change even in a static
+        # shot. Cache only the last pair of seeds and always advance the path.
+        previous = prior[np.argsort(costs)[:2], 12:] if legs is not None and path else ()
+        seeds = tuple(old.tobytes() for old in previous)
+        if seeds != history:
+            extra = []
+            for old in previous:
+                seed = legs.copy().reshape(8, 3)
+                seed[4:] = .82 * old.reshape(-1, 3) @ base[8, :3, :3].T
+                extra.append(_project(shapes, base, mobility, scale, seed.ravel()))
+            angles, errors = fixed, fixed_errors
+            if extra:
+                angles = np.vstack((fixed[:-1], extra, fixed[-1:]))
+                errors = fixed_errors[:-1] + _errors(shapes, base, np.stack(extra)) + fixed_errors[-1:]
+            history = seeds
         local = (angles.reshape(-1, 8, 3) @ base[8, :3, :3]).reshape(-1, 24)
         sequence = costs + 20 * np.sum((local[:, None] - prior[None])**2, axis=2)
         cost = np.sum(angles * (.85 * angles + .15 * (angles @ weight)), axis=1)
@@ -292,6 +357,6 @@ def solve_run(shapes, samples, scale):
     index = costs.argmin()
     result = []
     for angles, links in reversed(path):
-        result.append(angles[index])
+        result.append(angles[index].copy())
         index = links[index]
     return result[::-1]

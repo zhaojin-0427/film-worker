@@ -112,6 +112,7 @@ class RigChecks(unittest.TestCase):
             with patch.object(batch.quality, "media_report"):
                 with self.assertRaisesRegex(ValueError, "人物快照"):
                     worker.package_review(scene, meta)
+                worker.render.assert_not_called()
                 atomic_json(worker.stage / ".actor-geometry.json", snapshot)
                 with self.assertRaisesRegex(ValueError, "配色采样报告"):
                     worker.package_review(scene, meta)
