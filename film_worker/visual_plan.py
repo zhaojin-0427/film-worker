@@ -3,10 +3,11 @@ import json
 import math
 import os
 import subprocess
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from itertools import groupby
 from pathlib import Path
+from threading import Event
 
 import av
 from PIL import Image, ImageDraw, ImageOps
@@ -26,9 +27,9 @@ HAND_ACTIONS = ('逐人分别看两只手。手或物先于身体入画时，从
 
 
 class SelfReviewBlocked(EngineeringValidationError):
-    def __init__(self, issues):
+    def __init__(self, issues, *, coverage=''):
         self.issues = issues
-        super().__init__('自检仍有严重偏差，禁止交付。' + '。'.join(
+        super().__init__('自检仍有严重偏差，禁止交付。' + coverage + '。'.join(
             f"F{row['start']}–{row['end']} {row['issue']}" for row in issues))
 
 
@@ -439,7 +440,25 @@ def segment_handoffs(shot, objects, start, end, ranges):
     return sorted(result, key=lambda row: row['start'])
 
 
-def apply_changes(shot, start, end, answer, *, check_only=False):
+def _inherit_actor_anchors(updated, original):
+    """Resolve edited projections in frame order, including earlier segments of this shot."""
+    anchor = None
+    for index, key in enumerate(updated):
+        if 'at' in key:
+            anchor = None
+        elif 'uv' in key:
+            if 'anchor' in key:
+                anchor = key['anchor']
+            elif 'screen_h' in key or 'depth' in key:
+                old = original.get(key['f'], {})
+                if anchor is not None and any(key.get(k) != old.get(k) for k in ('uv', 'screen_h', 'depth')):
+                    updated[index] = dict(key, anchor=anchor)
+                else:
+                    # An unchanged layout calibration without an anchor resets to the feet.
+                    anchor = None
+
+
+def apply_changes(shot, start, end, answer, *, objects=None, check_only=False):
     """Merge local keyframe fields without dropping other joints or adjacent shots."""
     check_notes(answer)
     if answer.get('action') == 'pass' and not answer.get('changes'):
@@ -453,7 +472,9 @@ def apply_changes(shot, start, end, answer, *, check_only=False):
         track = shot['camera'] if camera else shot['tracks'].get(name)
         if not track or not isinstance(rows, list) or not rows:
             raise EngineeringValidationError(f'无效的修改轨道 {name}')
+        actor = not camera and objects is not None and objects.get(name, {}).get('kind') == 'actor'
         keys = {k['f']: k for k in track}
+        original = keys.copy() if actor else None
         for row in rows:
             f = row.get('f') if isinstance(row, dict) else None
             if type(f) is not int or not start <= f <= end:
@@ -468,6 +489,7 @@ def apply_changes(shot, start, end, answer, *, check_only=False):
                     current.pop(field, None)
             if 'uv' in row:
                 current.pop('at', None)
+            if 'uv' in row or (actor and 'uv' in current):
                 if 'screen_h' in row and 'depth' not in row:
                     current.pop('depth', None)
                 if 'depth' in row and 'screen_h' not in row:
@@ -478,6 +500,8 @@ def apply_changes(shot, start, end, answer, *, check_only=False):
                 row = dict(row, pose={**current.get('pose', {}), **row['pose']})
             keys[f] = dict(current, **row)
         updated = [keys[f] for f in sorted(keys)]
+        if actor:
+            _inherit_actor_anchors(updated, original)
         if updated != track:
             updates.append((track, updated))
     if not updates:
@@ -676,6 +700,8 @@ def refine(worker, phase, plan, instruction):
         if paired:
             frames.finish()
 
+    stop_dispatch = Event()
+
     def run(task):
         shot, numbers, tag, images, focus = task
         start, end = numbers[0], numbers[-1]
@@ -705,7 +731,9 @@ def refine(worker, phase, plan, instruction):
             response = f"""对有确切依据的明显偏差做连续修正。严禁把可见穿模或严重偏差仅记在 notes 中放行。
 若修改，给 {{"action":"patch","notes":"中文修改记录","changes":{{"对象ID":[{{"f":帧号,"pose":{{"torso":[角度,0,0]}}}}]}}}}。
 只给需要修改的字段，限本段。先处理最重要的转折，约 1200 token 内。不要返回完整镜头表。
-轨道是世界坐标 at 米或左上原点的 uv 比例搭配 screen_h 和 anchor，rot、pose 为本地XYZ角度绝对值，
+轨道用世界坐标 at 米或左上原点的 uv 比例搭配 screen_h 或 depth。人物在同一镜头同一轨道改动 uv 或重标定时，
+省略 anchor 沿用当前定位点（如面部 0.92），切回脚底须显式写 anchor=0。切镜或从 at 切回 uv 时重新标定。
+rot、pose 为本地XYZ角度绝对值，
 朝向 -Y，Z 朝上，前伸手臂为负 X。pose 允许 torso、head、upper_arm.L/R、forearm.L/R、thigh.L/R、shin.L/R。
 相机 $camera 可用 eye、aim、lens、roll。密集轨道 {compact(dense)} 每帧已有键，避免单帧跳变。其余轨道线性插值。
 对象和挂接关系 {compact(objects)}。有父物体时 at、rot 使用父级局部坐标，不要修改为 uv。
@@ -730,6 +758,9 @@ def refine(worker, phase, plan, instruction):
                 for row in blocking_issues(answer, start, end):
                     if any(n not in numbers for n in range(row['start'], row['end'] + 1)):
                         raise EngineeringValidationError('阻断范围越过未附图的帧段')
+                if single_pass:
+                    # The other slot can finish while checked_call is writing this checkpoint.
+                    stop_dispatch.set()
                 return
             if answer.get('issues') or answer.get('severity') in ('serious', 'critical', 'severe', 'block'):
                 raise EngineeringValidationError('有严重偏差时不得放行，请按本轮要求返回修正或阻断')
@@ -739,7 +770,7 @@ def refine(worker, phase, plan, instruction):
                     return
             if final and answer.get('action') != 'pass':
                 raise EngineeringValidationError('最后一轮复核只接受 pass 或含可见证据的 block')
-            apply_changes(shot, start, end, answer, check_only=True)
+            apply_changes(shot, start, end, answer, objects=plan['objects'], check_only=True)
             if answer['action'] == 'patch' and any(key['f'] not in numbers
                     for keys in answer['changes'].values() for key in keys):
                 raise EngineeringValidationError('修改越过未附图的帧段')
@@ -756,25 +787,38 @@ def refine(worker, phase, plan, instruction):
     answers = [None] * len(tasks)
     failure = None
     completed = worker.count - sum(len(numbers) for _, numbers in batches)
-    with ThreadPoolExecutor(max_workers=min(2, worker.request['model_slots'])) as pool:
-        jobs = {pool.submit(run, task): i for i, task in enumerate(tasks)}
-        for future in as_completed(jobs):
-            index = jobs[future]
-            try:
-                answers[index] = future.result()
-            except (ValueError, RuntimeError, OSError) as exc:
-                if not single_pass:
-                    raise
-                # Other segments are already in flight. Retain their checkpoints
-                # and honour a confirmed visual block even if one call timed out.
-                failure = failure or exc
-                continue
-            completed += len(batches[index][1])
-            worker.progress('codex_author' if phase == 'codex' else phase.replace('-', '_'), completed, worker.count)
+    slots = min(2, worker.request['model_slots'])
+    window = slots if single_pass else len(tasks)
+    dispatched = 0
+    jobs = {}
+    with ThreadPoolExecutor(max_workers=slots) as pool:
+        while True:
+            # Keep local reviews out of the executor queue so a block only leaves in-flight work.
+            while dispatched < len(tasks) and len(jobs) < window and not stop_dispatch.is_set():
+                jobs[pool.submit(run, tasks[dispatched])] = dispatched
+                dispatched += 1
+            if not jobs:
+                break
+            done, _ = wait(jobs, return_when=FIRST_COMPLETED)
+            for future in done:
+                index = jobs.pop(future)
+                try:
+                    answers[index] = future.result()
+                except (ValueError, RuntimeError, OSError) as exc:
+                    if not single_pass:
+                        raise
+                    # A later confirmed block takes precedence over a timeout.
+                    failure = failure or exc
+                    continue
+                completed += len(batches[index][1])
+                worker.progress('codex_author' if phase == 'codex' else phase.replace('-', '_'), completed, worker.count)
+    if single_pass:
+        job_metrics.record_review_coverage(worker.root, completed, worker.count)
     issues = [issue for (_, numbers), answer in zip(batches, answers, strict=True)
               if answer and answer['action'] == 'block' for issue in blocking_issues(answer, numbers[0], numbers[-1])]
     if issues:
-        raise SelfReviewBlocked(issues)
+        coverage = f'已核对 {completed}/{worker.count} 帧，未送出 {len(tasks) - dispatched} 段。' if single_pass else ''
+        raise SelfReviewBlocked(issues, coverage=coverage)
     if failure:
         raise failure
     notes, pending = [], set()
@@ -783,7 +827,7 @@ def refine(worker, phase, plan, instruction):
             if 'handoffs' in answer:
                 shot['handoffs'] = segment_handoffs(shot, plan['objects'], numbers[0], numbers[-1], answer['handoffs'])
             if answer.get('changes'):
-                apply_changes(shot, numbers[0], numbers[-1], answer)
+                apply_changes(shot, numbers[0], numbers[-1], answer, objects=plan['objects'])
                 pending.update(key['f'] for track in answer['changes'].values() for key in track)
         notes.append(f"{frame_ranges(numbers)} {answer['notes']}")
     if reviewing and scope is not None and len(scope) < worker.count:

@@ -7,6 +7,21 @@ from film_worker import job_metrics
 
 
 class MetricsTests(unittest.TestCase):
+    def test_review_coverage_is_replaced_on_resume_and_reset_on_new_input(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            job_metrics.record(root, review_context='a')
+            for checked in (202, 202, 904):
+                job_metrics.record_review_coverage(root, checked, 904)
+                job_metrics.record(root, review_context='a')
+                stats = job_metrics.snapshot(root)
+                self.assertEqual((stats['self_review_checked_frames'], stats['self_review_total_frames']),
+                                 (checked, 904))
+                self.assertEqual(stats['self_review_rounds'], 1)
+            job_metrics.record(root, review_context='b')
+            self.assertNotIn('self_review_checked_frames', job_metrics.snapshot(root))
+            self.assertNotIn('self_review_total_frames', job_metrics.snapshot(root))
+
     def test_parallel_calls_include_reported_cost_only(self):
         with tempfile.TemporaryDirectory() as raw:
             folder = Path(raw)

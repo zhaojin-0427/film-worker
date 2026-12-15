@@ -46,6 +46,14 @@ class PanelStatsTests(unittest.TestCase):
         self.assertIn('1 次未返回用量', text)
         self.assertNotRegex(text, r'undefined|NaN| 0 (帧|Token|秒)|实渲')
 
+    def test_partial_review_does_not_imply_all_risk_frames_were_checked(self):
+        for checked in (0, 202, 904):
+            text = self.render(state='failed', stats=dict(schema=1, self_review_checked_frames=checked,
+                               self_review_total_frames=904, contact_frames=dict(risk=99)))
+            self.assertIn(f'已核对 {checked}/904 帧', text)
+            self.assertEqual('未覆盖全片' in text, checked < 904)
+            self.assertEqual('全片共识别 99 帧接触风险' in text, checked < 904)
+
     def test_legacy_snapshot_and_scan_failure(self):
         text = self.render(state='reused', stats=dict(schema=1, previews=0, reused_previews=0, self_review_calls=2))
         self.assertIn('原制作记录', text)

@@ -23,7 +23,7 @@ def snapshot(root):
                 repairs=0, previews=0, rendered_previews=0, reused_previews=0)
 
 
-def record(root, *, seconds=None, review_context=None, final_tag=None, **increments):
+def record(root, *, seconds=None, review_context=None, review_coverage=None, final_tag=None, **increments):
     # Model segments can finish on different threads. Only the parent worker writes this file.
     try:
         with _LOCK:
@@ -33,6 +33,10 @@ def record(root, *, seconds=None, review_context=None, final_tag=None, **increme
             if review_context and result.get('review_context') != review_context:
                 result['review_context'] = review_context
                 result['self_review_rounds'] = result.get('self_review_rounds', 0) + 1
+                result.pop('self_review_checked_frames', None)
+                result.pop('self_review_total_frames', None)
+            if review_coverage is not None:
+                result['self_review_checked_frames'], result['self_review_total_frames'] = review_coverage
             for field, count in increments.items():
                 result[field] = result.get(field, 0) + count
             for phase, elapsed in (seconds or {}).items():
@@ -41,6 +45,11 @@ def record(root, *, seconds=None, review_context=None, final_tag=None, **increme
             atomic_json(root / FILE, result)
     except (OSError, TypeError, ValueError, KeyError):
         logging.warning('工单耗时统计未写入，不影响生产')
+
+
+def record_review_coverage(root, checked, total):
+    """Replace the current review's coverage, including valid reused frames only once."""
+    record(root, review_coverage=(checked, total))
 
 
 def record_call(root, phase, log):

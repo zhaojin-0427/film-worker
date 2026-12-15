@@ -153,7 +153,7 @@ def job_request(source, root, config, tools, plan, versions):
     if not models:
         raise ValueError("请指定动作模型目录（--models），本地批量制作需要姿态分析")
     # The inference loader verifies these exact weight digests regardless of installation path.
-    key = object_hash([sha, profile, review, plan["backend"], MODELS, "local-11-v2", PALETTE_VERSION,
+    key = object_hash([sha, profile, review, plan["backend"], MODELS, "local-11-v3", PALETTE_VERSION,
                        contact_checks.VERSION])
     order = dict(kind="prepare", job_id=key, target_version=1, artifacts=[dict(
         role="source_video", media_type=kind, sha256=sha, size_bytes=source.stat().st_size)])
@@ -240,6 +240,23 @@ def execute(directory, request, cancelled):
         issue = media.read_json(error) if error.is_file() else {"message": "制作进程中断，详见 worker.log"}
         raise (RuntimeError if issue.get("retryable", True) else ValueError)(issue["message"])
     return media.read_json(directory / "result.json")
+
+
+def pending_delivery(directory, request):
+    """Recover a finished child result after the parent stopped before publication."""
+    try:
+        result = media.read_json(directory / 'result.json')
+        previous = media.read_json(directory / 'request.json')
+        order = request['assignment']['input_manifest']
+        report = result['report']
+        if (previous['assignment'] == request['assignment'] and report['type'] == 'local_batch'
+                and report['job_id'] == order['job_id'] and report['source_sha256'] == order['artifacts'][0]['sha256']
+                and report['dual_role_review'] == request['review_settings']['dual_role_review']
+                and result['sha256'] == digest(directory / 'out/delivery.zip')):
+            return result
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        pass
+    return None
 
 
 def deliver(directory, dest, result):
@@ -393,7 +410,11 @@ def run_batch(root, config, inputs, output, retries=1, *, cancelled=None, notify
                     checkpoint = folder / "state.json"
                     if model_recovery.read_state(checkpoint).get("state") == "timed_out":
                         checkpoint.replace(folder / "last-timeout.json")
-                result = None
+                result = pending_delivery(directory, request)
+                resumed = result is not None
+                if resumed:
+                    # Apply the current destination and disk reserve, even on a different volume.
+                    atomic_json(directory / 'request.json', request)
                 for attempt in range(1, retries + 2):
                     if cancelled.is_set():
                         return change(row, state="cancelled")
@@ -416,7 +437,7 @@ def run_batch(root, config, inputs, output, retries=1, *, cancelled=None, notify
                         change(row, state="retry", last_error=str(exc))
                         cancelled.wait(2 ** attempt)
                     else:
-                        return change(row, state="done", output=str(target), stats=job_metrics.snapshot(directory),
+                        return change(row, state="reused" if resumed else "done", output=str(target), stats=job_metrics.snapshot(directory),
                                       seconds=round(time.monotonic() - start, 2))
         except Exception as exc:
             stats = job_metrics.snapshot(directory) if directory and row.get('directory') else None

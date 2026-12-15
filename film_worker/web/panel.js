@@ -382,10 +382,14 @@ function batchStats(row) {
     const prefix = positive(stats.self_review_calls) ? "其中" : "自检";
     review.push(`${prefix}格式补发 ${stats.self_review_format_retries} 次`);
   }
+  const checked = stats.self_review_checked_frames, total = stats.self_review_total_frames;
+  const coverage = positive(total) && Number.isInteger(checked) && checked >= 0 && checked <= total;
+  const partial = coverage && checked < total;
+  if (coverage) review.push(`已核对 ${checked}/${total} 帧${partial ? "（未覆盖全片）" : ""}`);
   const contacts = stats.contact_frames;
   if (positive(contacts?.risk)) {
     const unknown = positive(contacts.unknown) ? `（其中 ${contacts.unknown} 帧无法判断是否入画）` : "";
-    review.push(`重点核对 ${contacts.risk} 帧接触风险${unknown}`);
+    review.push(`${partial ? "全片共识别" : "重点核对"} ${contacts.risk} 帧接触风险${unknown}`);
   }
   if (positive(contacts?.offscreen)) review.push(`画外风险 ${contacts.offscreen} 帧（仅记录）`);
 

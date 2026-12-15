@@ -153,11 +153,8 @@ def slot(root, name, count, stop=None):
             lock = instance_lock(root / f"{name}-{i}")
             try:
                 lock.__enter__()
-            except (BlockingIOError, PermissionError):
-                continue
-            except OSError as exc:
-                if os.name != "nt" or exc.errno not in (13, 36):
-                    raise
+            except InstanceBusy:
+                # instance_lock distinguishes contention from directory and file errors.
                 continue
             try:
                 yield i

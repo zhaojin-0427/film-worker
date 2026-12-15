@@ -167,6 +167,39 @@ class BatchTests(unittest.TestCase):
         self.assertIs(attempts[0], attempts[1])
         self.assertTrue(batch.completed(Path(row['output']), attempts[0]['report']['job_id']))
 
+    def test_restart_after_failed_publication_reuses_package_with_current_reserve(self):
+        with patch.object(batch, 'deliver', side_effect=PermissionError('目录被占用')):
+            failed, = self.run_jobs(retries=0, expected=1)
+        self.config['disk_reserve_gib'] = 2
+        self.output = self.root / '新交付盘'
+        with patch.object(batch, 'job_timeline', side_effect=AssertionError('不需要重新解码')):
+            resumed, = self.run_jobs()
+        self.process.assert_called_once()
+        self.assertEqual(resumed['state'], 'reused')
+        directory = Path(failed['directory'])
+        request = media.read_json(directory / 'request.json')
+        self.assertEqual(request['disk_reserve_gib'], 2)
+        self.assertTrue(batch.completed(Path(resumed['output']), request['assignment']['input_manifest']['job_id']))
+
+    def test_restart_rebuilds_damaged_or_unrelated_staging_package(self):
+        with patch.object(batch, 'deliver', side_effect=PermissionError('输出磁盘不可用')):
+            row, = self.run_jobs(retries=0, expected=1)
+        directory = Path(row['directory'])
+        for name in ('request.json', 'result.json', 'out/delivery.zip'):
+            with self.subTest(name=name):
+                path = directory / name
+                if name == 'request.json':
+                    old = media.read_json(path)
+                    old['assignment']['input_manifest_sha256'] = '0' * 64
+                    atomic_json(path, old)
+                else:
+                    path.write_bytes(b'incomplete')
+                self.output = self.root / Path(name).stem
+                self.process.reset_mock()
+                rebuilt, = self.run_jobs()
+                self.assertEqual(rebuilt['state'], 'done')
+                self.process.assert_called_once()
+
     def test_incomplete_or_foreign_package_is_never_published(self):
         for defect in (dict(omit="meta/motion/report.json"), dict(job_id="f" * 64), dict(omit=SNAPSHOT), dict(bad_rig=True)):
             with self.subTest(defect=defect):
