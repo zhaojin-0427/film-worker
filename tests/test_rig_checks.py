@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from film_worker import batch, bundles, media
+from film_worker import batch, bundles, contact_checks, media
 from film_worker.protocol import digest
 from film_worker.production_palette import PALETTE_VERSION
 from film_worker.rig_checks import PARENT, SNAPSHOT, validate_rig
@@ -91,6 +91,13 @@ class RigChecks(unittest.TestCase):
             scene = worker.stage / "scene.blend"
             meta = worker.stage / "meta.jsonl"
             scene.write_bytes(b"approved")
+            measured = dict(frames=worker.count, contacts=[], severe_frames=0, max_penetration_m=0.)
+            clear = dict(corrected_numbers=[], before=measured, after=measured)
+            contacts = contact_checks.summarize(dict(
+                source_sha256=digest(source), version=contact_checks.VERSION, frames=worker.count,
+                verified=True, prepared=digest(scene), actors=[dict(name=a['name'], start=1, end=worker.count,
+                body=clear, support=clear) for a in rig['actors']]))
+            atomic_json(worker.stage / contact_checks.REPORT, contacts)
             meta.write_bytes(b"{}\n")
             (worker.stage / "制作记录.md").write_bytes(b"fixture")
             worker.render = Mock()
@@ -117,7 +124,7 @@ class RigChecks(unittest.TestCase):
 
                 worker.run_tool = bind_with_palette
                 result = worker.package_review(scene, meta)
-                self.assertEqual(result["report"]["schema_version"], 2)
+                self.assertEqual(result["report"]["schema_version"], 3)
                 bundles.extract(worker.output / "delivery.zip", root / "unpacked", indexed=True)
                 self.assertEqual(media.read_json(root / "unpacked" / SNAPSHOT), snapshot)
                 rig["actors"][0]["bones"] = 10

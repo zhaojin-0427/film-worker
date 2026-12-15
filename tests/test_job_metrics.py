@@ -1,0 +1,26 @@
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from film_worker import job_metrics
+
+
+class MetricsTests(unittest.TestCase):
+    def test_parallel_calls_include_reported_cost_only(self):
+        with tempfile.TemporaryDirectory() as raw:
+            folder = Path(raw)
+            log = folder / 'call.log'
+            log.write_bytes(b'tokens used\r\n24,001\r\n')
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(lambda _: job_metrics.record_call(folder, 'self_review', log), range(4)))
+            log.write_text('missing usage')
+            job_metrics.record_call(folder, 'self_review', log)
+            job_metrics.record(folder, repairs=1, seconds={'render': 2})
+            job_metrics.record(folder, seconds={'render': 1.5})
+            saved = job_metrics.snapshot(folder)
+            self.assertEqual(saved['known_tokens'], 96004)
+            self.assertEqual(saved['calls'], 5)
+            self.assertEqual(saved['calls_without_usage'], 1)
+            self.assertEqual(saved['seconds']['render'], 3.5)
+            self.assertEqual(saved['repairs'], 1)

@@ -15,9 +15,9 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import bundles
+from . import bundles, github_release
 from .protocol import digest
-from .settings import ROOT, atomic_json, bundled_release
+from .settings import ROOT, atomic_json, bundled_release, load, official_remote
 from .startup import log_directory, running_panel
 from .state import InstanceBusy, instance_lock
 
@@ -64,14 +64,54 @@ class Releases:
             return json.loads(self.state_file.read_text(encoding="utf-8"))
         bundled = bundled_release()
         floor = bundled[1]["sequence"] if bundled else 0
-        return {"active": BASELINE, "previous": None, "pending": None, "floor": floor, "error": ""}
+        initial = dict(BASELINE, version=bundled[1]['version'], sequence=floor) if bundled else BASELINE
+        return {"active": initial, "previous": None, "pending": None, "floor": floor, "error": ""}
 
     def write(self, data):
         atomic_json(self.state_file, data)
 
+    def prefer_new_bundle(self):
+        """On launch, let a newer official installer supersede an older cached update."""
+        bundled = bundled_release()
+        if not bundled:
+            return
+        meta = bundled[1]
+        if not official_remote(meta.get("update_remote")):
+            return
+        try:
+            config = load(self.root / "config.json", migrate_signers=True)
+        except (ValueError, OSError):
+            # Keep the current release available for correcting local settings.
+            return
+        if not official_remote(config["update_remote"]) or not self.state_file.is_file():
+            return
+        state = self.state()
+        active, previous, pending = state["active"], state["previous"], state["pending"]
+        seq = meta["sequence"]
+        if seq <= max(state["floor"], active["sequence"], (pending or BASELINE)["sequence"]):
+            return
+        # Older state files record rollback by swapping active and previous, or by
+        # queuing the older previous version before restart. Respect both forms.
+        if ((previous and previous["sequence"] > active["sequence"]) or
+                (pending and pending["sequence"] < active["sequence"])):
+            return
+        initial = dict(BASELINE, version=meta["version"], sequence=seq)
+        state.update(floor=seq, error="", pending=None)
+        if active["commit"]:
+            # Keep the cached process as fallback until the new panel is ready.
+            state["pending"] = initial
+        else:
+            # An empty commit always means the installer directory now in use.
+            state["active"] = initial
+        self.write(state)
+
     def directory(self, release):
         commit = release["commit"]
         if not commit:
+            bundled = bundled_release()
+            if (bundled and official_remote(bundled[1].get("update_remote")) and release["sequence"]
+                    and release["sequence"] != bundled[1]["sequence"]):
+                raise ValueError(f"当前安装目录版本与记录不符，请从 {release['version']} 版安装包启动")
             return ROOT
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
             raise ValueError("程序提交号格式无效")
@@ -89,10 +129,14 @@ class Releases:
             raise ValueError("更新地址须为 HTTPS、SSH 或本机 Git 仓库的绝对路径")
         tag = config["update_tag"]
         signer_path = Path(config["update_signers"]).expanduser()
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", tag) or not signer_path.is_file():
-            raise ValueError("请填写发布标签和本机可信发布公钥文件")
+        use_release = official_remote(remote)
+        if not signer_path.is_file():
+            hint = "。使用官方公钥时，可清空可信公钥文件并保存配置以恢复安装包默认值" if use_release else ""
+            raise ValueError(f"找不到可信发布公钥文件，请检查路径 {signer_path}{hint}")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", tag):
+            raise ValueError("请填写有效的发布标签")
         git, uv = tools or (shutil.which("git"), shutil.which("uv"))
-        if not git:
+        if not git and not use_release:
             raise ValueError("找不到 Git，自动更新需要 Git")
         uv = os.environ.get("FILM_WORKER_UV") or uv or bundled_uv(ROOT)
         if not uv:
@@ -100,6 +144,9 @@ class Releases:
         git_env = {k: v for k, v in os.environ.items() if k not in {"FILM_WORKER_TOKEN", "GIT_DIR", "GIT_WORK_TREE"}}
         git_env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="Never")
         with instance_lock(self.data / "stage-lock"):
+            if use_release:
+                index = github_release.resolve(tag, signer_path)
+                return self.candidate(index['commit'], index['release'], None, uv, git_env, index=index)
             if not (self.repository / "HEAD").exists():
                 run([git, "init", "--bare", str(self.repository)], env=git_env)
             options = [git, "-C", str(self.repository)]
@@ -110,36 +157,42 @@ class Releases:
                  "-c", f"gpg.ssh.allowedSignersFile={signer_path.resolve()}", "verify-tag", REF], env=git_env)
             commit = run([*options, "rev-parse", "--verify", REF + "^{commit}"], env=git_env)
             meta = json.loads(run([*options, "show", f"{commit}:release.json"], env=git_env))
-            seq = meta.get("sequence")
-            state = self.state()
-            if not isinstance(meta.get("version"), str) or type(seq) is not int or seq < 1:
-                raise ValueError("发布清单缺少版本或序号")
-            if seq <= state["floor"]:
-                return None
-            if (platform_key() not in meta.get("platforms", []) or
-                    meta.get("protocol") != RELEASE_PROTOCOL or meta.get("state_format") != 1):
-                raise ValueError("更新包与本机系统、工作协议或数据格式不兼容")
-            candidate = {"commit": commit, "version": meta["version"], "sequence": seq}
-            project = self.directory(candidate)
-            if not (project / ".verified.json").exists():
-                self.prepare(options, uv, commit, meta, project, git_env)
-            return candidate
+            return self.candidate(commit, meta, options, uv, git_env)
 
-    def prepare(self, git, uv, commit, meta, project, env):
+    def candidate(self, commit, meta, options, uv, git_env, *, index=None):
+        seq = meta.get("sequence")
+        state = self.state()
+        if not isinstance(meta.get("version"), str) or type(seq) is not int or seq < 1:
+            raise ValueError("发布清单缺少版本或序号")
+        if seq <= state["floor"]:
+            return None
+        if (platform_key() not in meta.get("platforms", []) or
+                meta.get("protocol") != RELEASE_PROTOCOL or meta.get("state_format") != 1):
+            raise ValueError("更新包与本机系统、工作协议或数据格式不兼容")
+        candidate = {"commit": commit, "version": meta["version"], "sequence": seq}
+        project = self.directory(candidate)
+        if not (project / ".verified.json").exists():
+            self.prepare(options, uv, commit, meta, project, git_env, index=index)
+        return candidate
+
+    def prepare(self, git, uv, commit, meta, project, env, *, index=None):
         project.parent.mkdir(parents=True, exist_ok=True)
         archive_path = project.with_suffix(".zip.partial")
         if project.exists():
             shutil.rmtree(project)
         try:
             # The signed lock digest applies to repository bytes on every host.
-            run([*git, "-c", "core.autocrlf=false", "archive", "--format=zip", "--output", str(archive_path), commit], env=env)
+            if index is not None:
+                github_release.fetch(index, archive_path)
+            else:
+                run([*git, "-c", "core.autocrlf=false", "archive", "--format=zip", "--output", str(archive_path), commit], env=env)
             # The virtual environment must be created in its final path on both systems.
             bundles.extract(archive_path, project, indexed=False)
-            if meta["lock_sha256"] != digest(project / "uv.lock"):
-                raise ValueError("发布清单的依赖摘要与实际锁文件不一致")
+            if json.loads((project / 'release.json').read_bytes()) != meta:
+                raise ValueError('更新包内版本清单不一致')
+            requirements = portable_requirements(meta["lock_sha256"], project / "uv.lock")
             runtime_env = {**env, "UV_PROJECT_ENVIRONMENT": str(project / ".venv")}
             base_python = getattr(sys, "_base_executable", sys.executable)
-            requirements = portable_requirements(meta["lock_sha256"])
             if requirements:
                 offline_env = {**runtime_env, "UV_OFFLINE": "1", "UV_NO_CONFIG": "1", "UV_PYTHON_DOWNLOADS": "never"}
                 run([uv, "lock", "--check", "--offline", "--python", base_python], cwd=project, env=offline_env)
@@ -178,7 +231,19 @@ def bundled_uv(project):
     return None
 
 
-def portable_requirements(lock_sha256):
+def same_dependencies(installed, candidate):
+    # Only the version field in uv's single virtual root may differ, byte for byte.
+    version = re.compile(rb'(?m)^\[\[package\]\]\nname = "film-worker"\nversion = "([^"\n]+)"\n'
+                         rb'source = \{ virtual = "\." \}$')
+    before, after = installed.read_bytes(), candidate.read_bytes()
+    old, new = list(version.finditer(before)), list(version.finditer(after))
+    return (len(old) == len(new) == 1 and before[:old[0].start(1)] == after[:new[0].start(1)]
+            and before[old[0].end(1):] == after[new[0].end(1):])
+
+
+def portable_requirements(lock_sha256, candidate_lock):
+    if digest(candidate_lock) != lock_sha256:
+        raise ValueError("发布清单的依赖摘要与实际锁文件不一致")
     bootstrap = Path(os.environ.get("FILM_WORKER_BOOTSTRAP", ROOT))
     lock = bootstrap / "uv.lock"
     runtime = bootstrap / "runtime"
@@ -186,15 +251,26 @@ def portable_requirements(lock_sha256):
     manifest = runtime / "manifest.json"
     python = Path(os.environ.get("FILM_WORKER_BOOTSTRAP_PYTHON", sys.executable))
     marker = python.parent.parent.parent / "installed.txt"
-    if not (lock.is_file() and digest(lock) == lock_sha256 and marker.is_file()
+    if not (lock.is_file() and marker.is_file()
             and manifest.is_file() and requirements.is_file() and (runtime / "wheels").is_dir()):
         return None
+    installed_hash = digest(lock)
+    if installed_hash != lock_sha256:
+        release = bootstrap / "release.json"
+        if not release.is_file() or not same_dependencies(lock, candidate_lock):
+            return None
+        if json.loads(release.read_bytes()).get("lock_sha256") != installed_hash:
+            raise ValueError("安装包锁文件与原发布清单不一致")
     if marker.read_text(encoding="ascii") != digest(manifest):
         raise ValueError("安装包依赖清单与已验证的本机安装不一致")
     contents = json.loads(manifest.read_text(encoding="utf-8"))
     expected = next((item["sha256"] for item in contents["files"] if item["path"] == "wheels.txt"), None)
     if expected != digest(requirements):
         raise ValueError("安装包依赖清单的摘要不符")
+    expected_wheels = {item["path"]: item["sha256"] for item in contents["files"] if item["path"].startswith("wheels/")}
+    actual_wheels = {file.relative_to(runtime).as_posix(): digest(file) for file in (runtime / "wheels").glob("*.whl")}
+    if not expected_wheels or actual_wheels != expected_wheels:
+        raise ValueError("安装包 wheel 文件与依赖清单不一致")
     return requirements
 
 
@@ -227,6 +303,7 @@ def launcher(root, port, browser, test_http, *, background=False):
                 time.sleep(0.25)
             raise ValueError("执行端正在启动或切换版本，请稍后再次打开")
         bundled_paths()
+        releases.prefer_new_bundle()
         log = None
         if background:
             log_path = log_directory(root)/"startup.log"

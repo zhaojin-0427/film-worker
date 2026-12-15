@@ -9,6 +9,7 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from actor_guard import ACTOR_GEOMETRY, assert_unchanged
+import contact_checks
 from engineering_checks import EngineeringValidationError, require_cycles
 from production_palette import PALETTE_VERSION, VERSION_PROPERTY, prepare_palette
 
@@ -79,6 +80,19 @@ if os.environ.get("MOVIE_BUILTIN_RULES") == "1":
     if (motion / "report.json").is_file():
         from motion_alignment import measure
         measure(scene, timeline, motion)
+contacts = None
+if os.environ.get('MOVIE_VERIFY_CONTACTS') == '1':
+    project = Path(bpy.data.filepath)
+    path = project.parent / contact_checks.REPORT
+    contacts = contact_checks.recheck(scene, path, project, timeline)
+    if contacts['unresolved']:
+        raise EngineeringValidationError(contacts['unresolved'][0]['issue'])
 bpy.ops.file.pack_all()
 check_external_paths()
-bpy.ops.wm.save_as_mainfile(filepath=bpy.data.filepath)
+if 'FINISHED' not in bpy.ops.wm.save_as_mainfile(filepath=bpy.data.filepath):
+    raise RuntimeError('无法保存复检工程')
+if contacts is not None:
+    contacts['prepared'] = contact_checks.checksum(project)
+    temporary = path.with_suffix('.partial')
+    temporary.write_text(json.dumps(contacts, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+    temporary.replace(path)

@@ -51,6 +51,13 @@ class HardwareTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "性能预设"):
             settings.validate_config({"performance_preset": []})
 
+    def test_only_separate_cpu_scene_passes_with_memory_and_concurrent_gpu_work(self):
+        config, plan = self.configure({'performance_preset': 'performance'}, ram=(16225, 12500))
+        self.assertEqual(hardware.scene_threads(config, plan), 4)
+        for override in (dict(devices=[]), dict(available_mib=6000), dict(preset='manual'),
+                         dict(logical_cpus=4), dict(limits=dict(plan['limits'], slots=1))):
+            self.assertEqual(hardware.scene_threads(config, dict(plan, **override)), 0)
+
     def test_windows_backend_priority_timeout_and_manual_failure(self):
         cuda = dict(gpu(), backend="cuda")
         with patch.object(hardware.platform, "system", return_value="Windows"), \

@@ -1,6 +1,7 @@
 const form = document.querySelector("#form");
 const notice = document.querySelector("#notice");
 let csrf = "";
+let panelInstance = "";
 const nodeButtons = document.querySelectorAll("[data-node-control]");
 const nodeFeedback = document.querySelector("#node-feedback");
 const nodeLabels = {
@@ -388,6 +389,24 @@ function showBatchItem(row) {
   heading.append(title, actions);
   item.append(heading);
   if (row.output) item.append(element("p", "submission-path", row.output));
+  if (row.stats?.schema === 1) {
+    const stats = row.stats;
+    const facts = [];
+    if (row.state === "reused") facts.push("沿用完整交付，以下为原制作记录");
+    else if (row.seconds != null) facts.push(`总用时 ${elapsed(row.seconds)}`);
+    if (stats.motion_reused) facts.push("已复用动作分析");
+    facts.push(`返修 ${stats.repairs} 次`, `预览重用 ${stats.reused_previews} 帧`);
+    if (stats.calls) {
+      facts.push(`视觉请求 ${stats.calls} 次`);
+      const tokens = stats.known_tokens.toLocaleString("zh-CN");
+      facts.push(stats.calls_without_usage ? `已记录 ${tokens} Token，${stats.calls_without_usage} 次未返回用量` : `${tokens} Token`);
+    }
+    item.append(element("p", "batch-detail", facts.join(" · ")));
+    const phases = {motion: "动作分析", author: "制作", compile: "编译与接触修正", preview: "预览", self_review: "自检",
+      render: "正式渲染", bind: "绑定", encode: "编码", verify: "验收"};
+    const times = Object.entries(stats.seconds).map(([phase, value]) => `${phases[phase] || phase} ${elapsed(value)}`);
+    if (times.length) item.append(element("p", "batch-detail", times.join(" · ")));
+  }
   const problem = row.error || (row.state === "retry" && row.last_error);
   if (problem) item.append(element("p", "attention", problem));
   if (row.progress) {
@@ -491,7 +510,8 @@ function showResources(state) {
     details.push(title, presetNames[plan.preset], plan.gpu, `${plan.logical_cpus} 逻辑核`,
       plan.ram_mib && `内存 ${(plan.ram_mib / 1024).toFixed(1)} GiB`,
       `模型并发 ${limits.model_slots}`, `渲染并发 ${limits.render_slots}`, `传输并发 ${limits.transfer_slots}`,
-      `每次渲染 ${limits.cpu_threads} 线程`, `单片预计 ${plan.disk_estimate_gib} GiB`);
+      `每次渲染 ${limits.cpu_threads} 线程`, plan.scene_threads && `工程处理另用 ${plan.scene_threads} 线程`,
+      `单片预计 ${plan.disk_estimate_gib} GiB`);
   }
   document.querySelector("#hardware-detail").textContent = details.filter(Boolean).join(" · ");
   document.querySelector("#hardware-notes").textContent = plan?.notes?.join(" · ") ?? "";
@@ -515,13 +535,17 @@ async function refresh() {
   try {
     const state = await api("status");
     if (id !== refreshId || generation !== nodeGeneration) return;
+    if (panelInstance && state.instance !== panelInstance) {
+      window.location.reload();
+      return;
+    }
     const badge = document.querySelector("#connection");
     badge.textContent = state.connection === "stopped" ? "服务节点未运行" : stateNames[state.connection] ?? state.connection;
     badge.title = state.detail ?? "";
     badge.dataset.online = state.connection === "connected";
     const release = state.release;
     document.querySelector("#update-status").textContent = release ?
-      `${release.version} · ${release.commit.slice(0, 12) || "本地版本"} · ${state.update_status}` : "";
+      `${release.version} · ${release.commit.slice(0, 12) || "安装包"} · ${state.update_status}` : "";
     if (!nodeRequest) updateNodeState(state);
     showControls();
     showBatch(state);
@@ -559,6 +583,7 @@ async function refresh() {
 async function openPanel() {
   try {
     const data = await api("config");
+    panelInstance = data.instance;
     csrf = data.csrf;
     savedConfig = data.config;
     if (typeof data.oss_configured === "boolean") {

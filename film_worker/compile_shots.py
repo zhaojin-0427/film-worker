@@ -15,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from actor_guard import ACTOR_GEOMETRY, assert_unchanged, capture
 from artifact_staging import staging_directory
 from engineering_checks import EngineeringValidationError, require_cycles
+import contact_checks
+from preview_cache import SIGNATURES, write_signatures
 from shot_draft import inputs_hash
 from production_palette import (ACTOR_ROLES, KEY_ENERGY, PALETTE, PALETTE_VERSION, PROP_ROLES, ROLE_PROPERTY,
                                 VERSION_PROPERTY, apply_palette, color, material, prepare_palette)
@@ -374,6 +376,16 @@ def compile_plan(stage, preview):
         raise ValueError(f"镜头表只覆盖到第 {next_frame - 1} 帧，原片有 {count} 帧")
     scene.camera = cameras[1]
     scene.frame_set(1)
+    # Some Blender builds ignore the user preference for Python-inserted keys.
+    # Linearize only compiler-owned transform channels, leaving shot visibility stepped.
+    for action in bpy.data.actions:
+        for layer in action.layers:
+            for strip in layer.strips:
+                for bag in strip.channelbags:
+                    for curve in bag.fcurves:
+                        if curve.data_path in {'location', 'rotation_quaternion', 'lens', 'scale'}:
+                            for key in curve.keyframe_points:
+                                key.interpolation = 'LINEAR'
     shot_collections = {start: cam.users_collection[0] for start, cam in cameras.items()}
     original_actors = capture(scene) if fixed_palette else None
     detail = stage / "scene_details.py"
@@ -400,6 +412,11 @@ def compile_plan(stage, preview):
                 raise ValueError(f"{ob.name} 未指定配色，请用 apply_palette 设置物体类别")
             span(ob, start, shot["end"], count)
     scene.frame_set(1)
+    contacts = None
+    if fixed_palette:
+        contacts = contact_checks.solve(scene, plan, cast, joints, cameras, timeline)
+        scene.frame_set(1)
+        assert_unchanged(scene, original_actors)
     bpy.data.orphans_purge(do_recursive=True)
     if not fixed_palette:
         bpy.ops.file.pack_all()
@@ -409,11 +426,19 @@ def compile_plan(stage, preview):
             raise RuntimeError("无法保存 Blender 工程")
         (folder / "meta.jsonl").write_text("".join(json.dumps(s, ensure_ascii=False) + "\n" for s in meta), encoding="utf-8")
         (folder / ".draft-inputs").write_text(inputs_hash(stage), encoding="ascii")
-        output = ["scene.blend", "meta.jsonl", ".draft-inputs"]
+        output = ["scene.blend", "meta.jsonl"]
         if original_actors is not None:
             (folder / ACTOR_GEOMETRY).write_text(json.dumps(original_actors, ensure_ascii=False), encoding="utf-8")
             output.append(ACTOR_GEOMETRY)
-        for name in output:
+            contacts['compiled'] = contact_checks.checksum(folder / 'scene.blend')
+            (folder / contact_checks.REPORT).write_text(json.dumps(contacts, ensure_ascii=False, allow_nan=False),
+                                                        encoding='utf-8')
+            output.append(contact_checks.REPORT)
+        write_signatures(folder, stage, scene, timeline, plan)
+        output.append(SIGNATURES)
+        # The input stamp is the publication marker for this complete generation.
+        (stage / '.draft-inputs').unlink(missing_ok=True)
+        for name in [*output, '.draft-inputs']:
             (folder / name).replace(stage / name)
     if preview:
         out = stage / "draft-preview"

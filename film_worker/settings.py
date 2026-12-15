@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parent.parent
 KINDS = ["prepare", "revise", "finalize"]
 UPDATE_REMOTE = "https://github.com/zhaojin-0427/film-worker.git"
 LEGACY_REMOTE = "https://github.com/zgw494294-blip/film-worker.git"
+# SHA-256 of the complete Git-only release.allowed_signers shipped through 0.1.5 (LF).
+LEGACY_SIGNERS_SHA256 = "6a442e057d0a05e4667170c638d5654ddda9aa0e4c2e2592b5076228d2a7e99e"
 MODEL_FIELDS = ("codex_model", "codex_provider", "reasoning_effort")
 REVIEW_JPEG = {"fine": (94, 0), "standard": (85, 2), "economy": (78, 2)}
 REVIEW_FIELDS = ("review_clarity", "dual_role_review")
@@ -51,7 +53,7 @@ DEFAULTS = {
     "codex_provider": "",
     "reasoning_effort": "",
     "update_remote": UPDATE_REMOTE,
-    "update_tag": "stable",
+    "update_tag": "latest",
     "update_signers": "",
     "update_interval_minutes": 30,
     "update_window_start": "",
@@ -105,17 +107,46 @@ def bundled_release():
     return None
 
 
-def load(path):
+def official_remote(remote):
+    return isinstance(remote, str) and remote.rstrip("/").removesuffix(".git") == UPDATE_REMOTE.removesuffix(".git")
+
+
+def legacy_default_signers(value):
+    if not isinstance(value, str):
+        return False
+    path = Path(value)
+    if not path.is_absolute() or path.name != "release.allowed_signers":
+        return False
+    try:
+        if not path.is_file() or path.stat().st_size > 512:
+            return False
+        return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() == LEGACY_SIGNERS_SHA256
+    except (OSError, ValueError):
+        return False
+
+
+def load(path, *, migrate_signers=False):
     settings = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    original = settings.copy() if migrate_signers else None
     bootstrap, manifest = bundled_release() or (ROOT, {})
     signers = bootstrap / "release.allowed_signers"
     if not settings.get("update_remote"):
         settings["update_remote"] = manifest.get("update_remote") or UPDATE_REMOTE
     if settings["update_remote"] in (LEGACY_REMOTE, LEGACY_REMOTE.removesuffix(".git")):
         settings["update_remote"] = UPDATE_REMOTE
-    if not settings.get("update_signers") and signers.is_file():
+    official = official_remote(settings["update_remote"])
+    if not settings.get("update_tag"):
+        settings["update_tag"] = "latest" if official else "stable"
+    saved = settings.get("update_signers")
+    migrate = official and saved and saved != str(signers) and signers.is_file() and legacy_default_signers(saved)
+    if migrate or (not saved and signers.is_file()):
         settings["update_signers"] = str(signers)
-    return validate_config(settings)
+    config = validate_config(settings)
+    if migrate and migrate_signers:
+        # Only the launcher under its exclusive lock persists this one-time change.
+        # Leave the default relative to the installer even if its directory moves.
+        atomic_json(path, {**original, "update_signers": ""})
+    return config
 
 
 def validate_config(settings):

@@ -66,8 +66,14 @@ jobs:
               asset.with_suffix(".zip.sha256").write_text(f"{checksum}  {asset.name}\n", encoding="ascii")
               print(asset.name, checksum)
           PY
+      - name: Verify the signed update previously attached by the publisher
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$RELEASE_TAG" --pattern 'film-worker-update.*' --dir release-assets
+          python3 scripts/verify_release.py "$RELEASE_TAG" "$(git rev-parse "$RELEASE_TAG^{commit}")" release-assets
       - name: Upload to the draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "$RELEASE_TAG" release-assets/*.zip release-assets/*.sha256 --clobber
+          gh release upload "$RELEASE_TAG" release-assets/film-worker-v*.zip release-assets/*.sha256 --clobber

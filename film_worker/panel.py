@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import batch, hardware, model, startup
+from . import batch, hardware, job_metrics, model, startup
 from .model_recovery import location as recovery_location, write_state as write_recovery_state
 from .progress import panel_details
 from .releases import RESTART_FOR_UPDATE, Releases
@@ -144,6 +144,11 @@ class LocalBatch:
                     progress = Scheduler.current(directory, {"stage": "received", "completed": 0, "total": None})
                     row["progress"] = progress
                     row["details"] = panel_details(directory, progress, "prepare")
+                    row['stats'] = job_metrics.snapshot(directory)
+            elif row.get('state') == 'failed' and isinstance(row.get('directory'), str):
+                directory = Path(row['directory'])
+                if directory.parent == self.latest.parent:
+                    row['stats'] = job_metrics.snapshot(directory)
             if saved and not snapshot.get("output") and isinstance(row.get("output"), str):
                 output = Path(row["output"]).parent
             rows.append(row)
@@ -250,7 +255,7 @@ class Panel(ThreadingHTTPServer):
     def summary(self):
         release = self.updater.state()
         node_running = bool(self.scheduler and self.runner and self.runner.is_alive())
-        detail = dict(managed=self.managed, release=release["active"], update_status=release["error"] or self.update_display,
+        detail = dict(instance=self.instance, managed=self.managed, release=release["active"], update_status=release["error"] or self.update_display,
                       rollback_available=release["previous"] is not None, batch=self.batch.summary(node_running=node_running),
                       updating=self.update_lock.locked())
         if node_running:
@@ -357,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
                 oss_configured = bool(read_oss_keys(self.server.root))
             except (ValueError, OSError):
                 oss_configured = False
-            return self.reply(200, {"config": load(self.server.config), "csrf": self.server.csrf,
+            return self.reply(200, {"config": load(self.server.config), "csrf": self.server.csrf, "instance": self.server.instance,
                                     "windows": os.name == "nt", "production_roles": model.ROLES["production"],
                                     "production_model": model.ROLES["model"],
                                     "motion_default": os.getenv("FILM_WORKER_MOTION_MODELS", ""),

@@ -1,1 +1,1 @@
-film-worker namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPZF3IxSqNkXMpiwYTgKD+Ni1UqFWaIaMPOAtXhWWJyE
+film-worker namespaces="git,film-worker-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGpilmMjCTrej80F6Wfo/vAtUiUp5EZc97ooePTD2yk1

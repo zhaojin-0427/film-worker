@@ -123,3 +123,115 @@ class VisualPlanTest(unittest.TestCase):
             self.assertEqual(loaded["update_remote"], expected)
             self.assertTrue(loaded["dual_role_review"])
         self.assertEqual(model.ROLES["production"], {"白模制作员": "xhigh", "独立审核员": "xhigh"})
+
+    def paired_fixture(self, count=14):
+        self.worker.count = count
+        self.worker.env.update(self.worker.profile)
+        self.worker.timeline.update(source_sha256='a' * 64, time_base='1/24', end=count,
+                                    fps='24', pts=list(range(count)), audio_index=None)
+        (self.root / 'motion').mkdir()
+        media.write_json(self.root / 'motion/report.json', dict(cuts=[1], review_frames=[]))
+        (self.root / 'motion/tracks.jsonl').write_text('', encoding='utf-8')
+        shot = dict(start=1, end=count, description='舞者', camera=[dict(f=1)], tracks={'A': [dict(f=1)]})
+        plan = dict(objects={'A': dict(kind='actor', palette_role='lead')}, shots=[shot])
+        media.write_json(self.stage / 'shot-plan.json', plan)
+        movie = self.stage / visual_plan.draft_review.MOVIE
+        media.encode_images(movie, self.worker.timeline, (160, 180),
+                            lambda n: Image.new('RGB', (160, 180), (n * 11, 0, 0)), preview=True)
+        return plan
+
+    def test_first_review_covers_all_then_only_changes_and_neighbours(self):
+        plan = self.paired_fixture()
+        media.write_json(self.stage / 'contacts.json', dict(focus_frames=[9], unresolved=[]))
+        pairs = [str(n).zfill(64) for n in range(self.worker.count)]
+        patch_answer = dict(action='patch', notes='修正手肘', changes={'A': [dict(f=9, rot=[1, 0, 0])]})
+        ok = dict(action='pass', notes='手肘接触已连续')
+        with (patch.object(visual_plan.draft_review, 'pair_signatures', return_value=pairs),
+              patch.object(visual_plan, 'invoke', side_effect=[patch_answer, ok, ok]) as model_call):
+            visual_plan.author(self.worker, 'codex-self-review', '初检')
+            self.assertIn('范围 F1 至 F14', model_call.call_args.args[2])
+            self.assertTrue(any('-detail-' in path.name for path in model_call.call_args.args[3]))
+            pairs[9] = 'b' * 64
+            visual_plan.author(self.worker, 'codex-self-review', '复检')
+            self.assertIn('范围 F7 至 F12', model_call.call_args.args[2])
+            self.assertEqual(model_call.call_count, 2)
+            # An identical approved snapshot needs no more visual requests.
+            visual_plan.author(self.worker, 'codex-self-review', '本轮只复核')
+            self.assertEqual(model_call.call_count, 2)
+            # Corrupt review evidence must never suppress review of other ranges.
+            (self.root / '.checked-pairs.json').write_text('{}')
+            visual_plan.author(self.worker, 'codex-self-review', '本轮只复核')
+            self.assertIn('范围 F1 至 F14', model_call.call_args.args[2])
+            self.assertEqual(model_call.call_count, 3)
+        self.assertEqual(media.read_json(self.stage / 'shot-plan.json')['shots'][0]['tracks']['A'][-1]['f'], 9)
+        self.assertEqual(len(plan['shots'][0]['tracks']['A']), 1)
+
+    def test_skipped_video_frames_preserve_numbering_and_validate_tail(self):
+        frames = visual_plan.Frames(self.worker, True)
+        frames.decoded = iter([SimpleNamespace(to_image=lambda: 'one'), SimpleNamespace(to_image=lambda: 'two')])
+        self.assertEqual(list(frames.read([2])), ['two'])
+        with self.assertRaisesRegex(EngineeringValidationError, 'F3'):
+            frames.finish()
+        frames = visual_plan.Frames(self.worker, True)
+        frames.decoded = iter([object()] * 4)
+        with self.assertRaisesRegex(EngineeringValidationError, '超出'):
+            frames.finish()
+
+    def test_final_review_blocks_visible_severe_residual_and_cannot_be_record_only(self):
+        self.paired_fixture(3)
+        old = dict(action='record', notes='只记录剩余偏差')
+        blocked = dict(action='block', notes='脚穿过地板', issues=[
+            dict(start=2, end=3, source='脚掌位于地板上', difference='小腿穿入地板', fix='抬高骨盆并调整膝盖')])
+        with (patch.object(visual_plan.draft_review, 'pair_signatures', return_value=['a' * 64] * 3),
+              patch.object(visual_plan, 'invoke', side_effect=[old, blocked]) as invoke):
+            with self.assertRaises(visual_plan.SelfReviewBlocked) as exc:
+                visual_plan.author(self.worker, 'codex-self-review', '本轮只复核')
+        self.assertIn('小腿穿入地板', exc.exception.issues[0]['issue'])
+        self.assertEqual(invoke.call_count, 2)
+        self.assertFalse((self.root / '.checked-pairs.json').exists())
+        self.assertFalse((self.stage / '制作记录.md').exists())
+        blocked['issues'][0]['start'] = 0
+        with self.assertRaises(EngineeringValidationError):
+            visual_plan.blocking_issues(blocked, 1, 3)
+
+    def test_visual_repair_is_local_and_never_crosses_a_shot(self):
+        shots = [dict(start=a, end=b, description='演员', camera=[dict(f=a)], tracks={'A': [dict(f=a)]})
+                 for a, b in ((1, 9), (10, 16))]
+        scope = visual_plan.neighbours(visual_plan.repair_frames('返修要求\n[{"start":10,"end":11}]', 16), 16)
+        self.assertEqual(scope, set(range(8, 14)))
+        self.assertEqual([numbers for _, numbers in visual_plan.selected_segments(shots, 16, scope)],
+                         [[8, 9], [10, 11, 12, 13]])
+        self.assertIsNone(visual_plan.repair_frames('帧号不详', 16))
+        self.assertIsNone(visual_plan.repair_frames('[{"start":9,"end":17}]', 16))
+
+    def test_targeted_repair_never_approves_itself_when_pixels_unchanged(self):
+        self.paired_fixture()
+        ok = dict(action='pass', notes='已核对')
+        change = dict(action='patch', notes='回正朝向', changes={'A': [dict(f=8, rot=[1, 0, 0])]})
+        with (patch.object(visual_plan.draft_review, 'pair_signatures', return_value=['a' * 64] * 14),
+              patch.object(visual_plan.draft_review, 'current', return_value=True),
+              patch.object(visual_plan, 'invoke', side_effect=[ok, change, ok]) as invoke):
+            visual_plan.author(self.worker, 'codex-self-review', '首次')
+            visual_plan.author(self.worker, 'codex-visual-repair', '返修\n[{"start":7,"end":9}]')
+            self.assertIn('范围 F5 至 F11', invoke.call_args.args[2])
+            self.assertIn('上为原片，下为白模', invoke.call_args.args[2])
+            visual_plan.author(self.worker, 'codex-self-review', '本轮只复核')
+            self.assertEqual(invoke.call_count, 3)
+            self.assertIn('范围 F5 至 F11', invoke.call_args.args[2])
+
+    def test_sparse_review_combines_nearby_ranges_but_rejects_edits_to_unseen_gaps(self):
+        self.paired_fixture()
+        ok = dict(action='pass', notes='已核对')
+        gap = dict(action='patch', notes='误改原样保留的帧', changes={'A': [dict(f=8, rot=[1, 0, 0])]})
+        pairs = ['a' * 64] * 14
+        with (patch.object(visual_plan.draft_review, 'pair_signatures', return_value=pairs),
+              patch.object(visual_plan, 'invoke', side_effect=[ok, gap, ok, ok]) as invoke):
+            visual_plan.author(self.worker, 'codex-self-review', '初检')
+            pairs[1] = pairs[12] = 'b' * 64
+            visual_plan.author(self.worker, 'codex-self-review', '复核')
+            self.assertEqual(invoke.call_count, 3)
+            self.assertIn('范围 F1 至 F4、F11 至 F14', invoke.call_args.args[2])
+            self.assertIn('修改越过未附图的帧段', invoke.call_args.args[2])
+            media.write_json(self.stage / 'contacts.json', dict(unresolved=[dict(start=6, end=6)]))
+            visual_plan.author(self.worker, 'codex-self-review', '本轮只复核')
+            self.assertIn('范围 F4 至 F8', invoke.call_args.args[2])

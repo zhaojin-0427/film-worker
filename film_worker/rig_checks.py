@@ -75,7 +75,7 @@ def validate_rig(report, frames, snapshot=None):
 def delivery_rig(folder, report, entries):
     """Version 1 shipped the rig report alone. Version 2 pins the independent cast snapshot too."""
     version = report.get("schema_version")
-    if type(version) is not int or version not in (1, 2) or (version == 2 and SNAPSHOT not in entries):
+    if type(version) is not int or version not in (1, 2, 3) or (version >= 2 and SNAPSHOT not in entries):
         raise ValueError("交付版本无效或缺少原工程人物快照")
     if not (folder / "model_3d/scene.blend").stat().st_size:
         raise ValueError("交付工程为空")

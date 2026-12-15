@@ -168,6 +168,20 @@ def limits(config, cpus, total, available, devices):
                 transfer_slots=min(slots, transfers), cpu_threads=threads)
 
 
+def scene_threads(config, plan):
+    """Budget a single non-rendering Blender process alongside GPU work in local batches."""
+    budget = plan['limits']
+    cpus = plan.get('logical_cpus', 0)
+    if (not plan.get('devices') or plan.get('preset') == 'manual' or cpus < 8
+            or budget['slots'] <= budget['render_slots']):
+        return 0
+    render_mib = 2560 if config['final_width'] > 1920 else 1536
+    required = 1024 + (budget['slots'] + 1) * 1536 + budget['render_slots'] * render_mib
+    if (plan.get('available_mib') or 0) < required or (plan.get('ram_mib') or 0) < required + 1024:
+        return 0
+    return min(4, cpus // 4)
+
+
 def configure(config, tools, root):
     """Produce an effective config without writing machine-specific choices to disk."""
     requested = config["render_backend"]

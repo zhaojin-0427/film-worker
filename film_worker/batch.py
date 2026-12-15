@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import bundles, hardware, media, model, model_recovery, quality, settings
+from . import bundles, contact_checks, hardware, job_metrics, media, model, model_recovery, quality, settings
 from .artifact_staging import staging_directory
 from .processes import ProcessTree
 from .production import Production, VIDEO_SUFFIXES, dimensions
@@ -25,6 +25,10 @@ class LocalProduction(Production):
     """Share authoring, self-checks, visual repair and resumable rendering with server work."""
 
     def run_model(self, text, name, *, resume=None, context_hash=None):
+        with job_metrics.timed(self.root, 'self_review' if name == 'codex-self-review' else 'author'):
+            return self.author_segment(text, name, resume=resume, context_hash=context_hash)
+
+    def author_segment(self, text, name, *, resume=None, context_hash=None):
         if os.name != "nt":
             return super().run_model(text, name, resume=resume, context_hash=context_hash)
         from .visual_plan import author
@@ -47,7 +51,10 @@ class LocalProduction(Production):
         if digest(source) != self.timeline["source_sha256"]:
             raise ValueError("制作途中原片已更改，停止交付")
         size = self.final_size
-        frames = self.render(scene, size, "final")
+        contacts = media.read_json(self.stage / contact_checks.REPORT)
+        contact_checks.check(contacts, self.count, self.timeline['source_sha256'], scene=scene)
+        with job_metrics.timed(self.root, 'render'):
+            frames = self.render(scene, size, "final")
         source = self.root / ("source" + source.suffix.lower())
         with staging_directory(self.root, prefix="local-") as stage:
             for name in ("target", "white_model", "comparison", "model_3d", "meta"):
@@ -56,14 +63,19 @@ class LocalProduction(Production):
             white = stage / "white_model/white.mp4"
             comparison = stage / "comparison/comparison.mp4"
             shutil.copyfile(source, original)
-            self.export_scene(scene, stage)
+            with job_metrics.timed(self.root, 'bind'):
+                self.export_scene(scene, stage)
+            contacts['rigged'] = digest(stage / 'model_3d/scene.blend')
+            atomic_json(stage / 'meta' / contact_checks.REPORT, contacts)
             palette = PaletteAudit(stage / "meta/palette.json")
             read = lambda n: palette.png(n, media.rgb(media.frame_path(frames, n)))
-            codec = self.encode_pair(original, size, read, white, comparison)
+            with job_metrics.timed(self.root, 'encode'):
+                codec = self.encode_pair(original, size, read, white, comparison)
             self.progress("verify_technical")
-            quality.media_report(stage / "meta/video-technical.jsonl", self.order["job_id"],
-                                 [("source_video", original), ("white_video", white), ("comparison_video", comparison)],
-                                 formal=False, on_frame=palette.video)
+            with job_metrics.timed(self.root, 'verify'):
+                quality.media_report(stage / "meta/video-technical.jsonl", self.order["job_id"],
+                                     [("source_video", original), ("white_video", white), ("comparison_video", comparison)],
+                                     formal=False, on_frame=palette.video)
             palette.finish()
             approved = self.audit_delivery(scene, meta, comparison)
             shutil.copyfile(scene.parent / ACTOR_GEOMETRY, stage / SNAPSHOT)
@@ -72,7 +84,9 @@ class LocalProduction(Production):
             shutil.copyfile(self.stage / "制作记录.md", stage / "meta/制作记录.md")
             if (self.root / "motion").is_dir():
                 shutil.copytree(self.root / "motion", stage / "meta/motion")
-            report = dict(schema_version=2, type="local_batch", job_id=self.order["job_id"],
+            atomic_json(stage / 'meta' / job_metrics.FILE, job_metrics.snapshot(self.root))
+            report = dict(schema_version=3, type="local_batch", job_id=self.order["job_id"],
+                          contact_version=contact_checks.VERSION,
                           source_sha256=self.timeline["source_sha256"], frame_count=self.count,
                           final_size=dimensions(size), environment=self.env, encoder=codec,
                           production_method="codex_trial", dual_role_review=self.dual_role,
@@ -105,7 +119,8 @@ def job_request(source, root, config, tools, plan, versions):
     models = config.get("motion_models") or os.getenv("FILM_WORKER_MOTION_MODELS")
     if not models:
         raise ValueError("请指定动作模型目录（--models），本地批量制作需要姿态分析")
-    key = object_hash([sha, profile, review, plan["backend"], models, "local-11-v1", PALETTE_VERSION])
+    key = object_hash([sha, profile, review, plan["backend"], models, "local-11-v2", PALETTE_VERSION,
+                       contact_checks.VERSION])
     order = dict(kind="prepare", job_id=key, target_version=1, artifacts=[dict(
         role="source_video", media_type=kind, sha256=sha, size_bytes=source.stat().st_size)])
     return dict(local_batch=True, assignment=dict(input_manifest=order, input_manifest_sha256=object_hash(order)),
@@ -212,7 +227,8 @@ def completed(path, key):
             or len(entries) != len(files) or not required <= entries
             or any(digest(path / "files" / bundles.safe_path(row["path"])) != row["sha256"] for row in files)):
         raise ValueError(f"已有交付内容发生变化，保留原文件 {path}")
-    delivery_rig(path / "files", index, entries)
+    rig = delivery_rig(path / "files", index, entries)
+    contact_checks.delivery_contacts(path / 'files', index, entries, rig)
     delivery_palette(path / "files", index, entries)
     return True
 
@@ -227,6 +243,11 @@ def run_batch(root, config, inputs, output, retries=1, *, cancelled=None, notify
     tools = settings.resolve_tools(config)
     versions = settings.inspect_tools(tools)
     cfg, plan = hardware.configure(config, tools, root)
+    scene_threads = hardware.scene_threads(cfg, plan)
+    if scene_threads:
+        plan['scene_threads'] = scene_threads
+        per_render = max(1, (plan['logical_cpus'] - scene_threads - 1) // cfg['render_slots'])
+        cfg['cpu_threads'] = plan['limits']['cpu_threads'] = min(cfg['cpu_threads'], per_render)
     cfg.update({k: v for k, v in model.production_profile(cfg, "白模制作员").items() if k in settings.MODEL_FIELDS})
     batch = root / "batch"
     batch.mkdir(parents=True, exist_ok=True)
@@ -283,7 +304,7 @@ def run_batch(root, config, inputs, output, retries=1, *, cancelled=None, notify
             target = output / f"{source.stem[:48]}-{key[:12]}"
             with slot(directory, "local", 1, cancelled):
                 if completed(target, key):
-                    return change(row, state="reused", output=str(target))
+                    return change(row, state="reused", output=str(target), stats=job_metrics.snapshot(target / 'files/meta'))
                 # A new batch gets a fresh bounded retry budget, never reset it inside this run.
                 for folder in (model_recovery.location(directory), model_recovery.location(directory) / "auditor"):
                     checkpoint = folder / "state.json"
@@ -303,7 +324,8 @@ def run_batch(root, config, inputs, output, retries=1, *, cancelled=None, notify
                         change(row, state="retry", last_error=str(exc))
                         cancelled.wait(2 ** attempt)
                     else:
-                        return change(row, state="done", output=str(target), seconds=round(time.monotonic() - start, 2))
+                        return change(row, state="done", output=str(target), stats=job_metrics.snapshot(directory),
+                                      seconds=round(time.monotonic() - start, 2))
         except Exception as exc:
             change(row, state="cancelled" if cancelled.is_set() else "failed", error=str(exc)[:1024])
 

@@ -45,6 +45,7 @@ def detect(source, probe, count, frames):
 def prepare(stage, source, intake, timeline, model):
     from PIL import Image, ImageDraw, ImageOps
     from .production_palette import PALETTE_VERSION
+    from .settings import atomic_json
 
     count = len(timeline["pts"])
     starts, note = detect(source, json.loads((intake / "probe.json").read_text(encoding="utf-8-sig")), count, intake / "frames")
@@ -80,10 +81,11 @@ def prepare(stage, source, intake, timeline, model):
             lifted.save(refs / f"{offset // 6 + 1:03d}-暗部观察.jpg", quality=86)
     context = dict(timeline=str(intake / "timeline.json"), model=str(model),
                    palette_version=PALETTE_VERSION, candidates=starts, note=note)
-    (stage / "draft-context.json").write_text(json.dumps(context, ensure_ascii=False, indent=2), encoding="utf-8")
     template = dict(objects={}, shots=[dict(start=a, end=b, description="", camera=[dict(f=a)],
                                            tracks={}) for a, b in ranges])
-    (stage / "shot-plan.json").write_text(json.dumps(template, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not (stage / 'shot-plan.json').is_file():
+        atomic_json(stage / 'shot-plan.json', template)
+    atomic_json(stage / 'draft-context.json', context)
     return starts
 
 
@@ -94,9 +96,10 @@ def compile_command(blender_prefix, stage):
 
 def inputs_hash(stage):
     digest = hashlib.sha256((HERE / "compile_shots.py").read_bytes())
-    digest.update((HERE / "production_palette.py").read_bytes())
-    digest.update((HERE / "actor_guard.py").read_bytes())
-    for name in ("draft-context.json", "shot-plan.json", "scene_details.py"):
+    for module in ('production_palette.py', 'actor_guard.py', 'preview_cache.py', 'contact_*.py', 'support_*.py'):
+        for script in sorted(HERE.glob(module)):
+            digest.update(script.read_bytes())
+    for name in ("draft-context.json", "shot-plan.json", "scene_details.py", "grips.json"):
         path = stage / name
         if path.is_file():
             digest.update(name.encode() + b"\x00" + hashlib.sha256(path.read_bytes()).digest())
@@ -107,3 +110,14 @@ def current(stage):
     stamp = stage / ".draft-inputs"
     return (stamp.is_file() and stamp.read_text().strip() == inputs_hash(stage)
             and (stage / "scene.blend").is_file() and (stage / "meta.jsonl").is_file())
+
+
+def compiled_contacts(stage):
+    """Draft review must use the compiled bytes, never the in-place prepared file."""
+    from . import contact_checks
+    try:
+        result = json.loads((stage / contact_checks.REPORT).read_bytes())
+        return (result['version'] == contact_checks.VERSION and isinstance(result['unresolved'], list)
+                and result['compiled'] == contact_checks.checksum(stage / 'scene.blend'))
+    except (KeyError, TypeError, OSError, ValueError):
+        return False
