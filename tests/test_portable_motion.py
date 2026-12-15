@@ -25,7 +25,9 @@ class PortableMotionTests(unittest.TestCase):
                   patch.object(portable, "get_uv"), patch.object(portable, "package_wheels", return_value=[])):
                 portable.bundle(args)
             with zipfile.ZipFile(next(root.glob("*.zip"))) as archive:
-                for name in ("scripts/verify_delivery.py", "film_worker/__init__.py", "film_worker/rig_checks.py"):
+                for name in ("scripts/verify_delivery.py", "film_worker/__init__.py", "film_worker/rig_checks.py",
+                             "film_worker/palette_check.py", "film_worker/production_palette.py",
+                             "film_worker/engineering_checks.py"):
                     archive.extract("film-worker/" + name, root)
             result = subprocess.run([sys.executable, "-I", "film-worker/scripts/verify_delivery.py", "--help"],
                                     cwd=root, capture_output=True, timeout=20, check=True)

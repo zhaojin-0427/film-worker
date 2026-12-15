@@ -277,7 +277,7 @@ def verify(scene, actors, frames, names, reference):
     return maximum
 
 
-def export(output, report):
+def export(output, report, *, local_palette=False):
     source = Path(bpy.data.filepath).resolve()
     if len({source, output, report}) != 3:
         raise ValueError("原始工程、交付工程、检查报告须使用不同路径")
@@ -311,6 +311,11 @@ def export(output, report):
                 error = verify(bpy.context.scene, details, frames, names, reference)
         else:
             shutil.copyfile(source, candidate)
+        if local_palette:
+            from palette_check import visible_samples
+
+            samples = visible_samples(bpy.context.scene)
+            report.with_name("palette.json").write_text(json.dumps(samples, ensure_ascii=False), encoding="utf-8")
         result = dict(verified=True, armatures=len(details), frames=len(frames), bones_per_actor=len(PARENT),
                       objects_checked=len(names) if actors else 0, bones_checked=len(PARENT) * len(details),
                       max_matrix_error=error, tolerance=TOLERANCE, actors=details)
@@ -319,4 +324,6 @@ def export(output, report):
 
 
 if __name__ == "__main__":
-    export(*(Path(path).resolve() for path in sys.argv[sys.argv.index("--") + 1:]))
+    args = sys.argv[sys.argv.index("--") + 1:]
+    local = args[:1] == ["--local-palette"]
+    export(*(Path(path).resolve() for path in (args[1:] if local else args)), local_palette=local)

@@ -155,6 +155,7 @@ class VisualReview:
             text = f"""你是独立审核员，只根据所附的全部对比图判断，不调用工具，不委派。
 每格上面是原片，下面是白模，底部是源帧号。{self.additional}
 {quality.L3_RULES}
+{prompt_table()}
 {quality.REVIEW_CHECKLIST}
 逐张检查。返回 JSON 对象，字段 verdict 为 pass 或 revise，inspected 为已核实帧号整数数组，
 issues 为问题数组，每项有 start、end（源帧整数）、source、difference、fix（各 160 字以内）。

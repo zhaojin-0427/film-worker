@@ -39,6 +39,8 @@ class LocalProduction(Production):
 
     def package_review(self, scene, meta):
         from .actor_guard import ACTOR_GEOMETRY
+        from .palette_check import PaletteAudit
+        from .production_palette import PALETTE_VERSION
         from .rig_checks import SNAPSHOT
 
         source = self.sources["source_video"]
@@ -54,14 +56,16 @@ class LocalProduction(Production):
             white = stage / "white_model/white.mp4"
             comparison = stage / "comparison/comparison.mp4"
             shutil.copyfile(source, original)
-            read = lambda n: media.rgb(media.frame_path(frames, n))
+            self.export_scene(scene, stage)
+            palette = PaletteAudit(stage / "meta/palette.json")
+            read = lambda n: palette.png(n, media.rgb(media.frame_path(frames, n)))
             codec = self.encode_pair(original, size, read, white, comparison)
             self.progress("verify_technical")
             quality.media_report(stage / "meta/video-technical.jsonl", self.order["job_id"],
                                  [("source_video", original), ("white_video", white), ("comparison_video", comparison)],
-                                 formal=False)
+                                 formal=False, on_frame=palette.video)
+            palette.finish()
             approved = self.audit_delivery(scene, meta, comparison)
-            self.export_scene(scene, stage)
             shutil.copyfile(scene.parent / ACTOR_GEOMETRY, stage / SNAPSHOT)
             shutil.copyfile(meta, stage / "meta/scene.jsonl")
             shutil.copyfile(self.root / "intake/timeline.json", stage / "meta/timeline.json")
@@ -72,7 +76,7 @@ class LocalProduction(Production):
                           source_sha256=self.timeline["source_sha256"], frame_count=self.count,
                           final_size=dimensions(size), environment=self.env, encoder=codec,
                           production_method="codex_trial", dual_role_review=self.dual_role,
-                          automatic_review=approved)
+                          automatic_review=approved, palette_version=PALETTE_VERSION)
             self.progress("package_delivery")
             archive = self.output / "delivery.zip"
             bundles.build(stage, report, archive)
@@ -90,6 +94,8 @@ def discover(inputs):
 
 
 def job_request(source, root, config, tools, plan, versions):
+    from .production_palette import PALETTE_VERSION
+
     kind = next((mime for mime, suffix in VIDEO_SUFFIXES.items() if suffix == source.suffix.lower()), None)
     if not kind or not source.is_file():
         raise ValueError(f"不支持或找不到视频 {source.name}")
@@ -99,7 +105,7 @@ def job_request(source, root, config, tools, plan, versions):
     models = config.get("motion_models") or os.getenv("FILM_WORKER_MOTION_MODELS")
     if not models:
         raise ValueError("请指定动作模型目录（--models），本地批量制作需要姿态分析")
-    key = object_hash([sha, profile, review, plan["backend"], models, "local-11-v1"])
+    key = object_hash([sha, profile, review, plan["backend"], models, "local-11-v1", PALETTE_VERSION])
     order = dict(kind="prepare", job_id=key, target_version=1, artifacts=[dict(
         role="source_video", media_type=kind, sha256=sha, size_bytes=source.stat().st_size)])
     return dict(local_batch=True, assignment=dict(input_manifest=order, input_manifest_sha256=object_hash(order)),
@@ -186,6 +192,7 @@ def deliver(directory, dest, result):
 
 
 def completed(path, key):
+    from .palette_check import delivery_palette
     from .rig_checks import delivery_rig
 
     if not path.exists():
@@ -206,6 +213,7 @@ def completed(path, key):
             or any(digest(path / "files" / bundles.safe_path(row["path"])) != row["sha256"] for row in files)):
         raise ValueError(f"已有交付内容发生变化，保留原文件 {path}")
     delivery_rig(path / "files", index, entries)
+    delivery_palette(path / "files", index, entries)
     return True
 
 

@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw, ImageOps
 
 from . import draft_review, media, model, quality
 from .engineering_checks import EngineeringValidationError
+from .production_palette import prompt_table
 from .protocol import digest
 from .settings import atomic_json, object_hash
 from .state import slot
@@ -183,6 +184,7 @@ def first_pass(worker, old, phase, instruction):
 用 JSON 对象返回，禁止代码块和省略号。格式 {{"action":"write","notes":"中文制作记录，含帧段、标定与残留偏差","plan":{{"objects":...,"shots":[...]}}}}。
 程序稍后另按连续帧分段细化动作。本轮只建可渲染的精简初稿，每镜每轨先写首帧和1至2个关键转折，
 优先给出主角、主要道具结构和机位。用 group 和 parts 表现复杂道具。控制在约 2000 token 内。不要使用图片贴片。{quality.L3_RULES}
+{prompt_table()}
 {schema}
 候选镜头 {compact(old)}
 动作测量为[源帧号,人物列表]，关节是原画面 x、y 像素和置信度，遮挡缺失的点用相邻帧和固定骨长推断。{motion_context(worker)}
@@ -318,7 +320,8 @@ def refine(worker, phase, plan, instruction):
 片段内轨道抽样 {compact(samples)}
 动作分析为[帧号,人物列表]，点为[源图x,y,置信度]。注意遮挡和误识别。{motion_context(worker, start, end)}
 {projection_context(worker, start, end) if paired else ''}
-{quality.L3_RULES}"""
+{quality.L3_RULES}
+{prompt_table()}"""
 
         def validate(answer):
             if final and isinstance(answer, dict) and answer.get('action') == 'record' and not answer.get('changes'):

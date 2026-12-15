@@ -13,6 +13,7 @@ from PIL import Image, ImageChops, ImageStat
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from film_worker.palette_check import delivery_palette
 from film_worker.rig_checks import delivery_rig
 
 
@@ -199,6 +200,7 @@ def verify(root, original=None):
         rig = delivery_rig(folder, report, entries)
     except ValueError as exc:
         raise ValueError(f"rig report mismatch: {exc}") from exc
+    palette = delivery_palette(folder, report, entries)
     times = [t * Fraction(timeline["time_base"]) for t in timeline["pts"] + [timeline["end"]]]
     check(len(times) == count + 1 and count > 0 and times[0] == 0 and times[-1] == Fraction(timeline["duration"])
           and all(a < b for a, b in zip(times, times[1:])), "invalid timeline")
@@ -222,7 +224,7 @@ def verify(root, original=None):
     review_missing = not author_checked or bool(report.get("dual_role_review") and not independent_checked)
     return dict(technical_passed=not (black["white"] or black["comparison"]), job_id=report["job_id"],
                 source_sha256=report["source_sha256"], original_checked=original is not None, videos=videos,
-                motion_status=motion["status"], rig_report={k: v for k, v in rig.items() if k != "actors"},
+                motion_status=motion["status"], palette=palette, rig_report={k: v for k, v in rig.items() if k != "actors"},
                 author_review_recorded=author_checked, independent_review_recorded=independent_checked,
                 visual_review_required=review_missing, **metrics)
 

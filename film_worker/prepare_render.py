@@ -10,7 +10,7 @@ import bpy
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from actor_guard import ACTOR_GEOMETRY, assert_unchanged
 from engineering_checks import EngineeringValidationError, require_cycles
-from production_palette import ROLE_PROPERTY, apply_palette
+from production_palette import PALETTE_VERSION, VERSION_PROPERTY, prepare_palette
 
 
 # Blender can refer to its installed brushes even in an otherwise empty scene.
@@ -65,11 +65,16 @@ if os.environ.get("MOVIE_BUILTIN_RULES") == "1":
     if images:
         raise EngineeringValidationError("白模工程必须用原生几何和纯色材质，发现图片素材：" + ", ".join(images[:5]))
     actor_snapshot = Path(os.environ.get("MOVIE_ACTOR_GEOMETRY", Path(bpy.data.filepath).parent / ACTOR_GEOMETRY))
-    if actor_snapshot.is_file():
-        assert_unchanged(scene, json.loads(actor_snapshot.read_text(encoding="utf-8")))
-    for obj in scene.objects:
-        if ROLE_PROPERTY in obj:
-            apply_palette(obj, obj[ROLE_PROPERTY])
+    original = json.loads(actor_snapshot.read_text(encoding="utf-8")) if actor_snapshot.is_file() else None
+    if original is not None:
+        assert_unchanged(scene, original)
+    # Frozen projects predating versioned scenes retain the reviewed appearance.
+    # Compiling a v1 shot plan produces a new v2 scene and its own fresh snapshot.
+    if scene.get(VERSION_PROPERTY) == PALETTE_VERSION:
+        if original is None:
+            raise EngineeringValidationError("固定配色工程缺少 L3 人物快照，请重新编译镜头表")
+        prepare_palette(scene)
+        assert_unchanged(scene, original)
     motion = Path(os.environ["MOVIE_JOB_TIMELINE"]).parent.parent / "motion"
     if (motion / "report.json").is_file():
         from motion_alignment import measure

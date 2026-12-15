@@ -16,7 +16,8 @@ from actor_guard import ACTOR_GEOMETRY, assert_unchanged, capture
 from artifact_staging import staging_directory
 from engineering_checks import EngineeringValidationError, require_cycles
 from shot_draft import inputs_hash
-from production_palette import ACTOR_ROLES, PALETTE, PROP_ROLES, ROLE_PROPERTY, apply_palette, color, material
+from production_palette import (ACTOR_ROLES, KEY_ENERGY, PALETTE, PALETTE_VERSION, PROP_ROLES, ROLE_PROPERTY,
+                                VERSION_PROPERTY, apply_palette, color, material, prepare_palette)
 
 RAD = math.radians
 UP = Vector((0, 0, 1))
@@ -151,7 +152,7 @@ def actor(name, definition, collection, library):
         ob.location = pivots[joint] - (pivots[parent] if parent else Vector((0, 0, 0)))
         if role:
             ob["movie_actor_body"] = True
-            apply_palette(ob, role)
+            apply_palette(ob, role, body_template=load_actor(library)[1][0])
         else:
             ob.material_slots[0].link = "OBJECT"
             ob.material_slots[0].material = material(definition.get("color", "#5280bd"))
@@ -329,7 +330,10 @@ def compile_plan(stage, preview):
     context = load(stage / "draft-context.json")
     timeline, plan = load(stage / context["timeline"]), load(stage / "shot-plan.json")
     definitions = plan["objects"]
-    fixed_palette = context.get("palette_version") == 1
+    version = context.get("palette_version")
+    if version is not None and version not in (1, PALETTE_VERSION):
+        raise EngineeringValidationError(f"不支持的固定配色版本 {version}，请更新执行端")
+    fixed_palette = version is not None
     if fixed_palette:
         definitions = {name: palette_spec(name, spec) for name, spec in definitions.items()}
     count = len(timeline["pts"])
@@ -352,7 +356,7 @@ def compile_plan(stage, preview):
     background = PALETTE["background"][1] if fixed_palette else plan.get("background", "#aaaaaa")
     next(n for n in scene.world.node_tree.nodes if n.type == "BACKGROUND").inputs[0].default_value = color(background)
     sun_data = bpy.data.lights.new("Key", "SUN")
-    sun_data.energy, sun_data.angle = 2.2, RAD(16)
+    sun_data.energy, sun_data.angle = KEY_ENERGY, RAD(16)
     sun = new_object("Key", sun_data, scene.collection)
     sun.rotation_euler = (RAD(34), RAD(-22), RAD(-32))
     bpy.context.preferences.edit.keyframe_new_interpolation_type = "LINEAR"
@@ -379,6 +383,8 @@ def compile_plan(stage, preview):
                                                       apply_palette=apply_palette))
     if original_actors is not None:
         require_cycles(scene.render.engine)
+        scene[VERSION_PROPERTY] = PALETTE_VERSION
+        prepare_palette(scene)
         assert_unchanged(scene, original_actors)
     for shot in plan["shots"]:
         start = shot["start"]

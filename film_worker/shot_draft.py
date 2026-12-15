@@ -44,6 +44,7 @@ def detect(source, probe, count, frames):
 
 def prepare(stage, source, intake, timeline, model):
     from PIL import Image, ImageDraw, ImageOps
+    from .production_palette import PALETTE_VERSION
 
     count = len(timeline["pts"])
     starts, note = detect(source, json.loads((intake / "probe.json").read_text(encoding="utf-8-sig")), count, intake / "frames")
@@ -78,7 +79,7 @@ def prepare(stage, source, intake, timeline, model):
         if has_dark_frame:
             lifted.save(refs / f"{offset // 6 + 1:03d}-暗部观察.jpg", quality=86)
     context = dict(timeline=str(intake / "timeline.json"), model=str(model),
-                   palette_version=1, candidates=starts, note=note)
+                   palette_version=PALETTE_VERSION, candidates=starts, note=note)
     (stage / "draft-context.json").write_text(json.dumps(context, ensure_ascii=False, indent=2), encoding="utf-8")
     template = dict(objects={}, shots=[dict(start=a, end=b, description="", camera=[dict(f=a)],
                                            tracks={}) for a, b in ranges])

@@ -19,7 +19,7 @@ BASE = Path(__file__).resolve().parent
 
 MOVIE = "首版自检对比.mp4"
 STAMP = ".draft-review.json"
-REVIEW_VERSION = 2
+REVIEW_VERSION = 3
 
 
 def current(stage):

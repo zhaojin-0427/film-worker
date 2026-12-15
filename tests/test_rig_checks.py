@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 from film_worker import batch, bundles, media
 from film_worker.protocol import digest
+from film_worker.production_palette import PALETTE_VERSION
 from film_worker.rig_checks import PARENT, SNAPSHOT, validate_rig
 from film_worker.settings import atomic_json
 
@@ -105,6 +106,16 @@ class RigChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "人物快照"):
                     worker.package_review(scene, meta)
                 atomic_json(worker.stage / ".actor-geometry.json", snapshot)
+                with self.assertRaisesRegex(ValueError, "配色采样报告"):
+                    worker.package_review(scene, meta)
+
+                def bind_with_palette(name, command):
+                    bind(name, command)
+                    self.assertIn("--local-palette", command)
+                    atomic_json(Path(command[-1]).with_name("palette.json"), dict(version=PALETTE_VERSION,
+                                size=[1920, 1080], base_srgb={"lead": "#D63A3A"}, cuts=[1, 98], samples=[]))
+
+                worker.run_tool = bind_with_palette
                 result = worker.package_review(scene, meta)
                 self.assertEqual(result["report"]["schema_version"], 2)
                 bundles.extract(worker.output / "delivery.zip", root / "unpacked", indexed=True)

@@ -24,8 +24,9 @@ class ProductionTests(unittest.TestCase):
             work = Path(temp) / "work" / "work-fixture"
             assignment = dict(work_id=work.name, job_id="1", input_manifest_sha256="a" * 64,
                               input_manifest=dict(kind="prepare", job_id="1", target_version=1))
-            common = dict(paths={}, tools={"blender": "blender"}, cpu_threads=2,
-                          environment=dict(render_backend="optix", compatibility={"blender": "5.2.3", "decoder_id": "test"}))
+            profile = dict(codex_model="aj-sub/gpt-6.3-astra", codex_provider="magpie", reasoning_effort="xhigh")
+            common = dict(paths={}, tools={"blender": "blender"}, cpu_threads=2, production=profile,
+                          environment=dict(profile, render_backend="optix", compatibility={"blender": "5.2.3", "decoder_id": "test"}))
 
             def make_worker(attempt, *, input_sha=assignment["input_manifest_sha256"], threads=2):
                 folder = work / str(attempt)

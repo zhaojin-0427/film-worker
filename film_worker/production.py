@@ -271,13 +271,20 @@ class Production:
         return result
 
     def create_review(self, source):
-        if self.previous_attempts and not any(self.stage.iterdir()) and not (self.root / "prepared.json").exists():
+        from .production_palette import PALETTE_VERSION
+
+        prepared = self.root / "prepared.json"
+        identity = dict(input=self.request["assignment"]["input_manifest_sha256"])
+        if self.kind == "prepare":
+            identity["palette_version"] = PALETTE_VERSION
+        restored = False
+        if self.previous_attempts and not any(self.stage.iterdir()) and not prepared.exists():
             backend = self.env["render_backend"]
-            if render_resume.restore_review(
-                    self.previous_attempts, self.root, self.render_tag(None, self.review_size, backend),
-                    self.request["assignment"]["input_manifest_sha256"],
-                    auxiliary=(ACTOR_GEOMETRY, "shot-plan.json", "scene_details.py", "制作记录.md"),
-                    compatibility=self.env["compatibility"]):
+            restored = render_resume.restore_review(
+                self.previous_attempts, self.root, self.render_tag(None, self.review_size, backend), identity["input"],
+                auxiliary=(ACTOR_GEOMETRY, "shot-plan.json", "scene_details.py", "制作记录.md"),
+                compatibility=self.env["compatibility"])
+            if restored:
                 print("已复用上一轮核验通过的 Blender 工程和镜头记录", flush=True)
         if self.previous:
             annotator, approved = self.approval()
@@ -299,17 +306,22 @@ class Production:
             write_feedback(self.stage, images.parent, self.previous["version"], feedback["frames"])
         scene = self.stage / "scene.blend"
         meta = self.stage / "meta.jsonl"
-        prepared = self.root / "prepared.json"
-        expected = self.request["assignment"]["input_manifest_sha256"]
         saved = media.read_json(prepared) if prepared.is_file() else {}
+        if restored and self.kind == "prepare" and "palette_version" not in saved:
+            # restore_review already checked the versioned render tag against this exact scene.
+            saved["palette_version"] = PALETTE_VERSION
+            atomic_json(prepared, saved)
         repair_state = self.root / "visual-repair.json"
         repair = model_recovery.read_state(repair_state) if self.dual_role else {}
-        if repair.get("input") != expected:
-            repair = dict(input=expected, round=0)
-        hashes = {"input": expected, "scene": digest(scene) if scene.is_file() else "",
-                  "meta": digest(meta) if meta.is_file() else ""}
-        if saved and (all(saved.get(k) == v for k, v in hashes.items())
-                      or (saved.get("input") == expected and "issues" in repair)):
+        if not all(repair.get(k) == v for k, v in identity.items()):
+            repair = dict(identity, round=0)
+
+        def save_prepared():
+            atomic_json(prepared, dict(identity, scene=digest(scene), meta=digest(meta), environment=self.env))
+
+        if all(saved.get(k) == v for k, v in identity.items()) and (
+                "issues" in repair or (scene.is_file() and meta.is_file()
+                                       and saved.get("scene") == digest(scene) and saved.get("meta") == digest(meta))):
             self.accept_evidence(saved["environment"])
         else:
             recovery = self.recovery_at_start
@@ -333,14 +345,14 @@ class Production:
                     raise
                 attempted.write_text(str(exc) + "\n", encoding="utf-8")
                 self.author_and_validate(source, scene, meta, repair=str(exc))
-            atomic_json(prepared, dict(input=expected, scene=digest(scene), meta=digest(meta), environment=self.env))
+            save_prepared()
         if not self.dual_role:
             return self.package_review(scene, meta)
         while True:
             if "issues" in repair:
                 self.repair_visual(source, scene, meta, visual_review.RevisionNeeded(repair["issues"]), object_hash(repair))
-                atomic_json(prepared, dict(input=expected, scene=digest(scene), meta=digest(meta), environment=self.env))
-                repair = dict(input=expected, round=repair["round"])
+                save_prepared()
+                repair = dict(identity, round=repair["round"])
                 atomic_json(repair_state, repair)
             repair_limit_reached = repair["round"] >= visual_review.MAX_REPAIRS
             try:
@@ -349,7 +361,7 @@ class Production:
             except visual_review.RevisionNeeded as exc:
                 if repair_limit_reached:
                     raise visual_review.VisualReviewError(f"双角色审核返修达上限：{exc}") from None
-                repair = dict(input=expected, round=repair["round"] + 1, issues=exc.issues)
+                repair = dict(identity, round=repair["round"] + 1, issues=exc.issues)
                 atomic_json(repair_state, repair)
 
     def package_review(self, scene, meta):
@@ -883,8 +895,13 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             return self.render_locked(scene, target, purpose, on_frames=on_frames, index=index)
 
     def render_tag(self, scene_sha, target, backend):
-        return dict(scene_sha256=scene_sha, dimensions=list(target), renderer=self.tools["blender"],
-                    blender=self.env.get("compatibility", {}).get("blender"), count=self.count, backend=backend)
+        from .production_palette import PALETTE_VERSION
+
+        tag = dict(scene_sha256=scene_sha, dimensions=list(target), renderer=self.tools["blender"],
+                   blender=self.env.get("compatibility", {}).get("blender"), count=self.count, backend=backend)
+        if self.kind == "prepare":
+            tag["palette_version"] = PALETTE_VERSION
+        return tag
 
     def render_locked(self, scene, target, purpose, *, on_frames=None, index=0):
         backend = self.env["render_backend"]
@@ -1001,7 +1018,7 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
         with slot(Path(self.request["resources"]), "blender", self.request["render_slots"]):
             self.run_tool("bind-rig", self.blender_command("-b", "--disable-autoexec", str(scene),
                           "--python-exit-code", "1", "-P", str(HERE / "rig_delivery.py"),
-                          "--", str(output), str(report)))
+                          "--", *(["--local-palette"] if self.request.get("local_batch") else []), str(output), str(report)))
         if not output.is_file() or not output.stat().st_size:
             raise ValueError("缺少带骨架的交付工程")
         result = media.read_json(report)
