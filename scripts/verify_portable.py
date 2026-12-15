@@ -76,7 +76,9 @@ def verify(path, *, simulate=False):
             tools = marker.parent/"tools"
             suffix = ".exe" if os.name=="nt" else ""
             tests = Path(__file__).resolve().parent.parent/"tests"
-            env.update(FILM_WORKER_TEST_SIMULATION="1", FILM_TEST_FFMPEG=str(tools/("ffmpeg"+suffix)),
+            # Direct delivery tests use the same tool lookup as install_runtime.py.
+            env.update(FILM_WORKER_TEST_SIMULATION="1", FILM_WORKER_BUNDLED_TOOLS=str(tools),
+                       FILM_TEST_FFMPEG=str(tools/("ffmpeg"+suffix)),
                        FILM_TEST_FFPROBE=str(tools/("ffprobe"+suffix)))
             subprocess.run([str(python),"-m","unittest","discover","-s",str(tests),
                             "-p","test_media_simulation.py","-v"],cwd=project,env=env,check=True,timeout=300)

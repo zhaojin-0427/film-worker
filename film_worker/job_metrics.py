@@ -40,13 +40,18 @@ def record(root, *, seconds=None, **increments):
 
 def record_call(root, phase, log):
     try:
+        # The CLI can echo a complete shot plan after the usage line.
+        count = None
         with log.open('rb') as stream:
-            stream.seek(max(0, log.stat().st_size - 8192))
-            usage = re.findall(rb'(?im)^tokens used\s+([\d,]+)\s*$', stream.read())
-        count = int(usage[-1].replace(b',', b'')) if usage else None
+            for line in stream:
+                if line.strip().lower() == b'tokens used':
+                    value = next(stream, b'').strip()
+                    if re.fullmatch(rb'\d[\d,]*', value):
+                        count = int(value.replace(b',', b''))
     except (OSError, ValueError):
         count = None
-    record(root, calls=1, known_tokens=count or 0, calls_without_usage=int(count is None))
+    record(root, calls=1, known_tokens=count or 0, calls_without_usage=int(count is None),
+           self_review_calls=int(phase.startswith('codex-self-review-')))
 
 
 @contextmanager

@@ -1,14 +1,18 @@
 """Shot-local identity association, camera motion and two-sided gap recovery."""
 import math
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from statistics import median
 
-from .motion_pose import JOINTS, unknown
+from .motion_pose import JOINTS, MAX_PEOPLE, unknown
 
 
 MAX_GAP = 3
 MAX_GAP_SECONDS = .18
 ANCHOR_CONFIDENCE = .50
+MAX_MATCH_COST = .54
+AMBIGUITY_MARGIN = .05
+NEW_TRACK_COST = .60
+MAX_HISTORIES = 4 * MAX_PEOPLE
 
 
 def position(joint):
@@ -46,7 +50,7 @@ def _match_cost(history, person, time_s):
     distances = []
     for name in JOINTS[5:]:
         first, second = last["joints"][name], person["joints"][name]
-        if first["source"] == second["source"] == "pose":
+        if reliable(first) and reliable(second):
             distances.append(math.dist((first["x"] + dx, first["y"] + dy), position(second)) / scale)
     pose = median(distances) if len(distances) >= 2 else dist
     if min(dist, pose) > .5 or (iou < .05 and min(dist, pose) > .24):
@@ -54,29 +58,111 @@ def _match_cost(history, person, time_s):
     return .35 * dist + .45 * pose + .2 * (1 - iou) + .35 * (time_s - last_time)
 
 
+def _area(person):
+    x1, y1, x2, y2 = person["box"]
+    return max(1., (x2 - x1) * (y2 - y1))
+
+
+def _assignment(costs):
+    """Rectangular Hungarian assignment. Each detection also has its own new-ID column."""
+    n, m = len(costs), len(costs[0])
+    # Column zero is the root of each alternating path. Indices here are 1-based.
+    u, v, owner = [0.] * (n + 1), [0.] * (m + 1), [0] * (m + 1)
+    for row in range(1, n + 1):
+        owner[0] = row
+        slack, parent = [math.inf] * (m + 1), [0] * (m + 1)
+        seen = set()
+        column = 0
+        while owner[column]:
+            seen.add(column)
+            i = owner[column]
+            delta, best = math.inf, 0
+            for j, cost in enumerate(costs[i - 1], 1):
+                if j in seen:
+                    continue
+                reduced = cost - u[i] - v[j]
+                if reduced < slack[j]:
+                    slack[j], parent[j] = reduced, column
+                if slack[j] < delta:
+                    delta, best = slack[j], j
+            if not best:
+                return math.inf, []
+            for j in range(m + 1):
+                if j in seen:
+                    u[owner[j]] += delta
+                    v[j] -= delta
+                else:
+                    slack[j] -= delta
+            column = best
+        while column:
+            owner[column] = owner[parent[column]]
+            column = parent[column]
+    chosen = [None] * n
+    for j, i in enumerate(owner[1:]):
+        if i:
+            chosen[i - 1] = j
+    return -v[0], chosen
+
+
 class IdTracker:
     def __init__(self):
         self.histories = {}
         self.next_id = 1
+        self.previous_time = None
 
     def assign(self, people, time_s, *, cut=False):
         self.histories = {key: history for key, history in self.histories.items()
                           if not cut and time_s - history[-1][0] <= .32}
-        choices = sorted((_match_cost(history, p, time_s), key, i)
-                         for key, history in self.histories.items() for i, p in enumerate(people))
-        used = set()
-        for cost, key, i in choices:
-            if cost > .54 or key in used or "id" in people[i]:
+        previous_time, self.previous_time = self.previous_time, time_s
+        if not people:
+            return
+        keys = list(self.histories)
+        costs, candidates = [], []
+        for i, person in enumerate(people):
+            row = [_match_cost(self.histories[key], person, time_s) for key in keys]
+            if len(keys) > 1 or len(people) > 1:
+                # A small background detection can fall inside a foreground box.
+                for j, cost in enumerate(row):
+                    if cost > MAX_MATCH_COST:
+                        continue
+                    last = self.histories[keys[j]][-1][1]
+                    row[j] += .15 * abs(math.log(_area(person) / _area(last)))
+            row = [cost if cost <= MAX_MATCH_COST else math.inf for cost in row]
+            candidates.append([j for j, cost in enumerate(row) if cost < math.inf])
+            row.extend([math.inf] * len(people))
+            row[len(keys) + i] = NEW_TRACK_COST
+            costs.append(row)
+        total, matches = _assignment(costs)
+        demand = Counter(j for choices in candidates for j in choices)
+        for i, j in enumerate(matches):
+            # Check the best complete alternative for this observation, including
+            # an unmatched detection competing for another person's track.
+            contested = len(candidates[i]) > 1 or any(demand[k] > 1 for k in candidates[i])
+            if contested:
+                chosen, costs[i][j] = costs[i][j], math.inf
+                alternative, _ = _assignment(costs)
+                costs[i][j] = chosen
+                if alternative - total < AMBIGUITY_MARGIN:
+                    people[i]["ambiguous"] = True
+                    continue
+            if j >= len(keys):
                 continue
-            if any(abs(cost - other) < .05 and ((key == k) != (i == j)) for other, k, j in choices):
+            last_time, last = self.histories[keys[j]][-1]
+            reappeared = len(keys) > 1 and last_time != previous_time
+            if (contested or reappeared) and sum(reliable(last["joints"][k]) and reliable(people[i]["joints"][k])
+                                                 for k in JOINTS[5:]) < 3:
                 people[i]["ambiguous"] = True
-            people[i]["id"] = key
-            used.add(key)
+            else:
+                people[i]["id"] = keys[j]
         for p in people:
             if "id" not in p:
                 p["id"] = self.next_id
                 self.next_id += 1
-            self.histories.setdefault(p["id"], deque(maxlen=2)).append((time_s, p))
+            if not p.get("ambiguous"):
+                self.histories.setdefault(p["id"], deque(maxlen=2)).append((time_s, p))
+        if len(self.histories) > MAX_HISTORIES:
+            latest = sorted(self.histories, key=lambda key: self.histories[key][-1][0], reverse=True)
+            self.histories = {key: self.histories[key] for key in latest[:MAX_HISTORIES]}
 
 
 def _lk(first, second, points):
@@ -176,6 +262,8 @@ class GapRepair:
                     if row["time_s"] - old["time_s"] > MAX_GAP_SECONDS:
                         break
                     if key not in people:
+                        if any(p.get("ambiguous") for p in people.values()):
+                            break
                         continue
                     previous = people[key]
                     if previous.get("ambiguous"):

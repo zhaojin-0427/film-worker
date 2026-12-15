@@ -61,6 +61,18 @@ class BatchCapacityTests(unittest.TestCase):
         self.execute.side_effect = lambda *args: running.wait()
         self.assertEqual([r["state"] for r in self.run_jobs(0)], ["done", "done"])
 
+    def test_new_working_directory_exists_before_disk_probe(self):
+        self.root = self.root / '新目录' / '批量数据'
+        self.inputs = self.inputs[:1]
+        config, plan = hardware.configure.return_value
+
+        def configure(cfg, tools, root):
+            self.assertTrue(root.is_dir())
+            return config, plan
+
+        hardware.configure.side_effect = configure
+        self.assertEqual(self.run_jobs(0)[0]['state'], 'done')
+
     def test_shortage_is_per_job_and_disk_is_measured_again(self):
         self.cfg["slots"] = 1
         other = self.root / "another.mp4"

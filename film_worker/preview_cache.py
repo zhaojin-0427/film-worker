@@ -19,7 +19,8 @@ def file_hash(path):
 
 def renderer_version():
     modules = ('compile_shots.py', 'preview_cache.py', 'actor_guard.py', 'production_palette.py',
-               'prepare_render.py', 'render_frames.py', 'hardware_blender.py', 'contact_*.py', 'support_*.py')
+               'prepare_render.py', 'render_frames.py', 'render_static.py', 'hardware_blender.py',
+               'contact_*.py', 'support_*.py')
     return checksum({path.name: file_hash(path) for pattern in modules for path in HERE.glob(pattern)})
 
 

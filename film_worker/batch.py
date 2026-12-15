@@ -22,14 +22,14 @@ from .state import slot
 
 
 class LocalProduction(Production):
-    """Share authoring, self-checks, visual repair and resumable rendering with server work."""
+    """Local jobs use a single read-only self-review plus an optional independent auditor."""
 
     def run_model(self, text, name, *, resume=None, context_hash=None):
         with job_metrics.timed(self.root, 'self_review' if name == 'codex-self-review' else 'author'):
             return self.author_segment(text, name, resume=resume, context_hash=context_hash)
 
     def author_segment(self, text, name, *, resume=None, context_hash=None):
-        if os.name != "nt":
+        if os.name != "nt" and name != 'codex-self-review':
             return super().run_model(text, name, resume=resume, context_hash=context_hash)
         from .visual_plan import author
         extra = ""
@@ -242,6 +242,7 @@ def run_batch(root, config, inputs, output, retries=1, *, cancelled=None, notify
         raise ValueError("输入目录中没有支持的视频")
     tools = settings.resolve_tools(config)
     versions = settings.inspect_tools(tools)
+    root.mkdir(parents=True, exist_ok=True)
     cfg, plan = hardware.configure(config, tools, root)
     scene_threads = hardware.scene_threads(cfg, plan)
     if scene_threads:
@@ -295,6 +296,7 @@ def run_batch(root, config, inputs, output, retries=1, *, cancelled=None, notify
 
     def process(source, row):
         start = time.monotonic()
+        directory = None
         try:
             if cancelled.is_set():
                 return change(row, state="cancelled")
@@ -327,7 +329,9 @@ def run_batch(root, config, inputs, output, retries=1, *, cancelled=None, notify
                         return change(row, state="done", output=str(target), stats=job_metrics.snapshot(directory),
                                       seconds=round(time.monotonic() - start, 2))
         except Exception as exc:
-            change(row, state="cancelled" if cancelled.is_set() else "failed", error=str(exc)[:1024])
+            stats = job_metrics.snapshot(directory) if directory and row.get('directory') else None
+            change(row, state="cancelled" if cancelled.is_set() else "failed", error=str(exc)[:1024],
+                   seconds=round(time.monotonic() - start, 2), stats=stats)
 
     with ThreadPoolExecutor(max_workers=cfg["slots"]) as pool:
         futures = [pool.submit(process, source, row) for source, row in zip(sources, rows)]

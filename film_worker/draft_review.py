@@ -74,7 +74,8 @@ def reusable_frames(cache, previous, keys, settings):
     return reused
 
 
-def generate(stage, source, blender, threads, backend="cpu", *, progress=None, timeline_path=None, device_id=None):
+def generate(stage, source, blender, threads, backend="cpu", *, progress=None, timeline_path=None, device_id=None,
+             reuse_static=False):
     if current(stage):
         return stage / MOVIE
     scene = stage / "scene.blend"
@@ -111,6 +112,8 @@ def generate(stage, source, blender, threads, backend="cpu", *, progress=None, t
                   "--cache-dir", str(stage.parent / ".gpu-cache")]
         if device_id:
             render += ["--device-id", device_id]
+        if reuse_static:
+            render.append('--reuse-static')
         if reused and needed:
             render += ['--frames', *map(str, needed)]
         if needed and progress is None:
@@ -128,6 +131,12 @@ def generate(stage, source, blender, threads, backend="cpu", *, progress=None, t
                         progress(render_stage, len(reused) + done, count)
                 if child.returncode:
                     raise subprocess.CalledProcessError(child.returncode, render)
+        copied = 0
+        if reuse_static and needed:
+            counts = read_json(frames / '.render-stats.json')
+            copied = counts['reused']
+            if counts != dict(rendered=len(needed) - copied, reused=copied, existing=0) or not 0 <= copied < len(needed):
+                raise ValueError('试渲帧统计与本轮请求不符')
         if progress is not None:
             progress('encode_draft')
         silent, encoded = folder / "silent.mp4", folder / MOVIE
@@ -155,8 +164,8 @@ def generate(stage, source, blender, threads, backend="cpu", *, progress=None, t
         write_json(folder / INDEX, dict(scene=scene_hash, movie=movie_hash, settings=settings, keys=keys,
                                         png=png, pairs=pairs))
         write_json(folder / STAMP, dict(version=REVIEW_VERSION, scene=scene_hash, movie=movie_hash,
-                                        index=intake.digest(folder / INDEX), rendered_frames=len(needed),
-                                        reused_frames=len(reused), changed_frames=changed))
+                                        index=intake.digest(folder / INDEX), rendered_frames=len(needed) - copied,
+                                        reused_frames=len(reused) + copied, changed_frames=changed))
         cache.mkdir(exist_ok=True)
         for number in needed:
             frame_path(frames, number).replace(frame_path(cache, number))
@@ -177,6 +186,7 @@ if __name__ == "__main__":
     parser.add_argument("--ffmpeg")
     parser.add_argument("--ffprobe")
     parser.add_argument("--report-progress", action="store_true")
+    parser.add_argument("--reuse-static", action="store_true")
     parser.add_argument("--timeline", type=Path)
     args = parser.parse_args()
     for name in ("ffmpeg", "ffprobe"):
@@ -185,4 +195,4 @@ if __name__ == "__main__":
     stage = args.stage.resolve()
     progress = Progress(stage.parent) if args.report_progress else None
     print(generate(stage, args.source.resolve(), args.blender, args.threads, args.backend, progress=progress,
-                   timeline_path=args.timeline, device_id=args.device_id))
+                   timeline_path=args.timeline, device_id=args.device_id, reuse_static=args.reuse_static))

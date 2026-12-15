@@ -7,11 +7,126 @@ from itertools import groupby
 VERSION = 1
 REPORT = 'contacts.json'
 KINDS = ('body', 'support')
+MAX_HANDOFF_GAP_M = .03
 
 
 def checksum(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def held_sides(items):
+    if isinstance(items, list) and all(isinstance(label, str) for label in items):
+        return dict.fromkeys(items, 'both')
+    if not isinstance(items, dict) or any(side not in ('L', 'R', 'both') for side in items.values()):
+        raise ValueError('held 应为道具名称列表，或按道具名称指定 L、R、both')
+    return items
+
+
+def handoff_ranges(shot, definitions):
+    """A free prop may change hands, with up to two simultaneous contact points."""
+    entries = shot.get('handoffs', [])
+    if not isinstance(entries, list):
+        raise ValueError('handoffs 必须是分时持物数组')
+    if not entries:
+        return []
+    support = shot.get('support')
+    if support is not None and not isinstance(support, dict):
+        raise ValueError('support 必须按本镜头的人物名称分组')
+    held, occupied, parents = set(), set(), set()
+    for label in shot['tracks']:
+        parent = definitions.get(label, {}).get('parent')
+        if isinstance(parent, str):
+            parents.add(parent.partition(':')[0])
+            if parent.endswith((':forearm.L', ':forearm.R')):
+                occupied.add((parent.rsplit(':', 1)[0], parent[-1]))
+    for owner, settings in (support or {}).items():
+        if not isinstance(settings, dict):
+            raise ValueError('support 必须按本镜头的人物名称分组')
+        items = held_sides(settings.get('held', {}))
+        held.update(items)
+        for side in items.values():
+            occupied.update((owner, s) for s in ('LR' if side == 'both' else side))
+    hands, props = set(), {}
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {'actor', 'side', 'object', 'start', 'end'}:
+            raise ValueError('分时持物须指定 actor、side、object、start、end')
+        actor, side, name = entry['actor'], entry['side'], entry['object']
+        first, last = entry['start'], entry['end']
+        if (not isinstance(actor, str) or not isinstance(name, str) or side not in ('L', 'R')
+                or actor not in shot['tracks'] or name not in shot['tracks']
+                or definitions.get(actor, {}).get('kind') != 'actor'
+                or type(first) is not int or type(last) is not int or not shot['start'] <= first <= last <= shot['end']):
+            raise ValueError('分时持物的角色、道具、左右手或镜头内帧段无效')
+        spec = definitions.get(name, {})
+        size = spec.get('size')
+        if (spec.get('kind') not in ('box', 'sphere', 'cylinder', 'cone') or spec.get('parent') or spec.get('parts')
+                or name in parents or not isinstance(size, list) or len(size) != 3
+                or not all(type(d) in (int, float) and 0 < d <= .4 for d in size)):
+            raise ValueError(f'{name} 分时持物需要独立的小型实体道具')
+        if name in held or (actor, side) in occupied:
+            raise ValueError(f'{name} 不可与 held 或已挂接的道具共用同一只手或物件')
+        for n in range(first, last + 1):
+            if (n, actor, side) in hands or props.get((n, name), 0) >= 2:
+                raise ValueError(f'F{n} 分时持物重叠，每手限一件，每件最多两只手')
+            hands.add((n, actor, side))
+            props[n, name] = props.get((n, name), 0) + 1
+    return entries
+
+
+def _measure_handoffs(scene, entries, actors, field):
+    from contact_support import _tip
+    from mathutils import Vector
+
+    current, subframe = scene.frame_current, scene.frame_subframe
+    try:
+        for row in entries:
+            arm = actors[row['actor']]['forearm.' + row['side']]
+            prop = scene.objects[row['object']]
+            tip = Vector(_tip(arm))
+            gaps = []
+            for n in range(row['start'], row['end'] + 1):
+                scene.frame_set(n)
+                world = arm.matrix_world @ tip
+                hit, point, _, _ = prop.closest_point_on_mesh(prop.matrix_world.inverted() @ world)
+                if not hit or arm.hide_render or prop.hide_render:
+                    raise ValueError(f'F{n} 无法测量已声明的手臂或道具')
+                gaps.append(round((prop.matrix_world @ point - world).length, 7))
+            row[field] = gaps
+    finally:
+        scene.frame_set(current, subframe=subframe)
+
+
+def _handoff_issues(report, peaks, before, after):
+    actors = {row['name']: row for row in report['actors']}
+    entries = report.get('handoffs', [])
+    if not isinstance(entries, list):
+        raise ValueError('分时持物报告格式错误')
+    for row in entries:
+        if not isinstance(row, dict) or not isinstance(row.get('actor'), str):
+            raise ValueError('分时持物报告格式错误')
+        actor = actors.get(row['actor'])
+        first, last = row.get('start'), row.get('end')
+        if (not actor or row.get('object') not in actor.get('objects', {}).values() or row.get('side') not in ('L', 'R')
+                or type(first) is not int or type(last) is not int
+                or not actor['start'] <= first <= last <= actor['end']):
+            raise ValueError('分时持物报告与镜头不符')
+        peaks.update((first, last))
+        for field, numbers in (('before_m', before), ('after_m', after)):
+            gaps = row.get(field)
+            if (not isinstance(gaps, list) or len(gaps) != last - first + 1 or
+                    not all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in gaps)):
+                raise ValueError('分时持物距离复检不完整')
+            missed = [n for n, gap in enumerate(gaps, first) if gap > MAX_HANDOFF_GAP_M]
+            numbers.update(missed)
+            if field == 'after_m':
+                for _, run in groupby(enumerate(missed), lambda item: item[1] - item[0]):
+                    frames = [n for _, n in run]
+                    worst = max(frames, key=lambda n: gaps[n - first])
+                    peaks.add(worst)
+                    yield dict(start=frames[0], end=frames[-1], issue=(
+                        f"{row['actor']} {row['side']} 手与 {row['object']} 脱离，"
+                        f"F{worst} 最大间距 {100 * gaps[worst - first]:.2f} cm"))
 
 
 def summarize(report):
@@ -39,6 +154,7 @@ def summarize(report):
                             issue = (f"{actor['name']} 的 {pair[0]} 与 {pair[1]} 仍相交，"
                                      f"F{worst['frame']} 最大深度 {100 * worst['penetration_m']:.2f} cm")
                             unresolved.append(dict(start=hits[0]['frame'], end=hits[-1]['frame'], issue=issue))
+    unresolved.extend(_handoff_issues(report, peaks, before, after))
     report.update(focus_frames=sorted(peaks), peak_frames=sorted(critical, key=lambda n: -critical[n]), unresolved=unresolved, summary=dict(
         actors=len(report['actors']), corrected_frames=len(corrected), before_frames=len(before),
         after_frames=len(after), severe_ranges=len(unresolved)))
@@ -46,26 +162,95 @@ def summarize(report):
 
 
 def solve(scene, plan, cast, joints, cameras, timeline):
-    from contact_solver import repair_actor
-    from contact_support import capture_support, repair_support
+    from contact_solver import audit_actor, repair_actor
+    from contact_support import audit_support, capture_support, repair_support
 
     report = dict(version=VERSION, frames=len(timeline['pts']), source_sha256=timeline.get('source_sha256'),
                   actors=[], verified=False)
     for shot in plan['shots']:
         start, end = shot['start'], shot['end']
         objects = cast[start]
+        ranges = handoff_ranges(shot, plan['objects']) if 'handoffs' in shot else []
+        group, actors, planted = [], {}, {}
+        options = dict(objects=objects, support=shot.get('support'))
         for name, limbs in joints[start].items():
             parts = dict(limbs, root=objects[name])
-            options = dict(objects=objects, support=shot.get('support'))
+            actor = parts['root'].name
+            actors[actor] = parts
+            planted[actor] = set()
             reference = capture_support(scene, parts, start, end, **options)
             body = repair_actor(scene, parts, start, end, camera=cameras[start])
-            support = repair_support(scene, parts, start, end, reference=reference, **options)
-            report['actors'].append(dict(name=parts['root'].name, start=start, end=end,
+            support = repair_support(scene, parts, start, end, reference=reference, planted=planted[actor], **options)
+            group.append(dict(name=actor, start=start, end=end,
                 objects={key: ob.name for key, ob in objects.items()}, settings=shot.get('support'),
                 body=body, support=support))
-    include_cast(scene, report, {cast[start][key].name: dict(limbs, root=cast[start][key])
-                                  for start, group in joints.items() for key, limbs in group.items()})
+        report['actors'].extend(group)
+        fixed = set()
+        if ranges:
+            from support_handoff import solve_handoffs
+            entries = [dict(row, actor=objects[row['actor']].name, object=objects[row['object']].name) for row in ranges]
+            actor_keys = {objects[row['actor']].name: row['actor'] for row in ranges}
+            fixed.update(actor_keys)
+            _measure_handoffs(scene, entries, actors, 'before_m')
+            written = solve_handoffs(scene, shot, objects, joints[start], cameras[start])
+            _measure_handoffs(scene, entries, actors, 'after_m')
+            report.setdefault('handoffs', []).extend(entries)
+            for row in group:
+                actor = row['name']
+                if actor not in fixed:
+                    continue
+                support = row['support']
+                frames = written.get(actor_keys[actor], [])
+                numbers = sorted(set(support['corrected_numbers']).union(frames))
+                support.update(handoff_frames=frames, corrected_numbers=numbers, corrected_frames=len(numbers))
+                row['body']['after'] = audit_actor(scene, actors[actor], start, end)
+                support['after'] = audit_support(scene, actors[actor], start, end, **options)
+        if len(group) < 2:
+            continue
+        from contact_cast import between, repair_cast
+        before = between(scene, actors, start, end)
+        _record_cast(group, before, 'before')
+        # Do not change the relative pose of independently keyed followers or
+        # solids, including another actor used as an explicit obstacle.
+        for row in group:
+            links = row['support']['after']
+            if links['held'] or links['shoes'] or links['solids']:
+                fixed.add(row['name'])
+                fixed.update(links['held'])
+                fixed.update(links['shoes'].values())
+        for settings in (shot.get('support') or {}).values():
+            if isinstance(settings, dict) and isinstance(settings.get('solids'), list):
+                for item in settings['solids']:
+                    key = item.get('object') if isinstance(item, dict) else item
+                    if isinstance(key, str) and key in objects:
+                        fixed.add(objects[key].name)
+        changes = repair_cast(scene, actors, start, end, before, camera=cameras[start], fixed=fixed, planted=planted)
+        for row in group:
+            actor = row['name']
+            if actor not in changes:
+                continue
+            support = row['support']
+            numbers = sorted(set(support['corrected_numbers']).union(changes[actor]['corrected_numbers']))
+            support.update(cast=changes[actor], corrected_numbers=numbers, corrected_frames=len(numbers))
+            row['body']['after'] = audit_actor(scene, actors[actor], start, end)
+            support['after'] = audit_support(scene, actors[actor], start, end, **options)
+        _record_cast(group, between(scene, actors, start, end) if changes else before, 'after')
     return summarize(report)
+
+
+def _record_cast(group, hits, phase):
+    # A pair belongs to the first actor in shot order. Both segment names carry their owner.
+    results = {row['name']: row['support'][phase] for row in group}
+    for result in results.values():
+        result['contacts'] = [hit for hit in result['contacts'] if not hit.get('between_actors')]
+    for hit in hits:
+        owner = hit['a'].rsplit(' · ', 1)[0]
+        results[owner]['contacts'].append(dict(hit, between_actors=True))
+    for result in results.values():
+        contacts = result['contacts']
+        result.update(collision_frames=len({i['frame'] for i in contacts}),
+                      severe_frames=len({i['frame'] for i in contacts if i['severe']}),
+                      max_penetration_m=max((i['penetration_m'] for i in contacts), default=0.0))
 
 
 def include_cast(scene, report, actors):
@@ -74,20 +259,7 @@ def include_cast(scene, report, actors):
         if len(group) < 2:
             continue
         from contact_cast import between
-        # A pair belongs to the first actor in shot order. Both segment names carry their owner.
-        for row in group:
-            after = row['support']['after']
-            after['contacts'] = [hit for hit in after['contacts'] if not hit.get('between_actors')]
-        for hit in between(scene, {a['name']: actors[a['name']] for a in group}, start, end):
-            owner = next(a for a in group if a['name'] == hit['a'].rsplit(' · ', 1)[0])
-            after = owner['support']['after']
-            after['contacts'].append(dict(hit, between_actors=True))
-        for row in group:
-            after = row['support']['after']
-            hits = after['contacts']
-            after.update(collision_frames=len({i['frame'] for i in hits}),
-                         severe_frames=len({i['frame'] for i in hits if i['severe']}),
-                         max_penetration_m=max((i['penetration_m'] for i in hits), default=0.0))
+        _record_cast(group, between(scene, {a['name']: actors[a['name']] for a in group}, start, end), 'after')
 
 
 def recheck(scene, path, project, timeline):
@@ -109,6 +281,8 @@ def recheck(scene, path, project, timeline):
         row['body']['after'] = audit_actor(scene, parts, start, end)
         row['support']['after'] = audit_support(scene, parts, start, end, objects=objects, support=row['settings'])
     include_cast(scene, report, actors)
+    if report.get('handoffs'):
+        _measure_handoffs(scene, report['handoffs'], actors, 'after_m')
     report['verified'] = True
     return summarize(report)
 
@@ -132,7 +306,8 @@ def check(report, count, source, *, scene=None, actors=None):
                     or any(c['severe'] or not start <= c['frame'] <= end or not math.isfinite(c['penetration_m'])
                            for c in result['contacts'])):
                 raise ValueError(f"{actor['name']} 仍有严重穿模或接触复检不完整")
-    if report.get('unresolved') != [] or report.get('summary') != summarize(dict(report))['summary']:
+    summarized = summarize(dict(report))
+    if report.get('unresolved') != [] or summarized['unresolved'] or report.get('summary') != summarized['summary']:
         raise ValueError('接触检测未通过或汇总不符')
     return report['summary']
 

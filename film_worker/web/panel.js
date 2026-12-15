@@ -116,7 +116,7 @@ const steps = {
   waiting_for_draft_blender: ["draft", "等待 Blender 槽位"],
   draft_compile: ["draft", "编译自检工程"], draft_review: ["draft", "准备全片自检渲染"],
   encode_draft: ["draft", "编码首版自检视频"], verify_draft: ["draft", "核验自检视频时序"],
-  codex_self_review: ["draft", "白模制作员逐镜对照与修正"],
+  codex_self_review: ["draft", "白模制作员逐镜核对"],
   preview_visual_review: ["draft", "试渲并送审低清关键帧"],
   preview_auditor: ["draft", "独立审核员检查低清关键帧"],
   codex_auditor: ["review", "独立审核员核对送审画面"],
@@ -395,9 +395,13 @@ function showBatchItem(row) {
     if (row.state === "reused") facts.push("沿用完整交付，以下为原制作记录");
     else if (row.seconds != null) facts.push(`总用时 ${elapsed(row.seconds)}`);
     if (stats.motion_reused) facts.push("已复用动作分析");
-    facts.push(`返修 ${stats.repairs} 次`, `预览重用 ${stats.reused_previews} 帧`);
+    facts.push(`预览 ${stats.previews} 次`, `预览复用 ${stats.reused_previews} 帧`);
+    if (stats.repairs) facts.push(`返修 ${stats.repairs} 次`);
+    if (stats.rendered_final != null) facts.push(`正式实渲 ${stats.rendered_final} 帧`, `静帧复用 ${stats.reused_final} 帧`);
+    if (stats.existing_final) facts.push(`续渲沿用 ${stats.existing_final} 帧`);
     if (stats.calls) {
       facts.push(`视觉请求 ${stats.calls} 次`);
+      if (stats.self_review_calls) facts.push(`其中自检请求 ${stats.self_review_calls} 次`);
       const tokens = stats.known_tokens.toLocaleString("zh-CN");
       facts.push(stats.calls_without_usage ? `已记录 ${tokens} Token，${stats.calls_without_usage} 次未返回用量` : `${tokens} Token`);
     }

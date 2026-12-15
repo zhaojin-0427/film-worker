@@ -11,13 +11,18 @@ from pathlib import Path
 import av
 from PIL import Image, ImageDraw, ImageOps
 
-from . import draft_review, job_metrics, media, model, quality
+from . import contact_checks, draft_review, job_metrics, media, model, quality
 from .engineering_checks import EngineeringValidationError
 from .preview_cache import valid_hashes
 from .production_palette import prompt_table
 from .protocol import digest
 from .settings import atomic_json, object_hash
 from .state import slot
+
+SEGMENT_LIMIT = 112
+HAND_ACTIONS = ('逐人分别看两只手。手或物先于身体入画时，从首次可见帧就按画面高度和位置设键。'
+                '托物准备、共同接触、分离和收手分别设键，交接后按肘、腕相对胸口的位置核对两只手的去向。'
+                '对有明确持物时段的独立小件，优先用单个实体表达轮廓，在 handoffs 中写明各只手的时段。')
 
 
 class SelfReviewBlocked(EngineeringValidationError):
@@ -106,32 +111,102 @@ class Frames:
 
 def motion_context(worker, numbers=None):
     folder = worker.root / "motion"
+    size = worker.timeline['display_size']
+    if not (folder / 'report.json').is_file():
+        return compact(dict(cuts=[], size=size, poses=[], review_frames=[]))
     report = media.read_json(folder / "report.json")
-    numbers = numbers or range(1, worker.count + 1)
-    stride = max(3, math.ceil(len(numbers) / 16))
-    visible = set(numbers)
-    selected = set(numbers[::stride]) | (visible & set(report['cuts']))
-    samples = []
+    visible = set(range(1, worker.count + 1) if numbers is None else numbers)
+    cuts = visible.intersection(report.get('cuts', []))
+    result = dict(cuts=sorted(cuts), size=size, poses=[],
+                  review_frames=[n for n in report.get('review_frames', []) if n in visible])
+    frames, shots = {}, {}
+    last = max(visible, default=0)
     with (folder / "tracks.jsonl").open(encoding="utf-8") as stream:
         for n, line in enumerate(stream, 1):
-            if n > numbers[-1]:
+            if n > last:
                 break
-            if n not in selected:
+            if n not in visible:
                 continue
             row = json.loads(line)
             if row['frame'] != n:
                 raise EngineeringValidationError('动作轨道帧号与原片不一致')
-            people = []
-            for person in row["people"][:4]:
-                points = {k: [round(v["x"]), round(v["y"]), round(v["confidence"], 2)]
-                          for k, v in person["joints"].items() if v["x"] is not None and v["y"] is not None}
-                if points:
-                    people.append([person["id"], points])
-            samples.append([row["frame"], people])
-    return json.dumps(dict(cuts=[n for n in report["cuts"] if n in visible],
-                           size=worker.timeline["display_size"], poses=samples,
-                           review_frames=[n for n in report["review_frames"] if n in visible]),
-                      ensure_ascii=False, separators=(",", ":"))
+            shots[n] = row.get('shot')
+            frames[n] = _direct_poses(row, *size)
+
+    scores, ranked = {}, {}
+    for n, people in frames.items():
+        if not people:
+            continue
+        # Never infer a turn or a continuous group across a cut or an unseen gap.
+        before = frames.get(n - 1, {}) if n not in cuts and shots.get(n - 1) == shots[n] else {}
+        after = frames.get(n + 1, {}) if n + 1 not in cuts and shots.get(n + 1) == shots[n] else {}
+        score, ranked[n] = _motion_rank(people, before, after, min(size))
+        scores[n] = score + 2 * (not before or not after)
+
+    # Bound the serialized payload even for crowds. Leave room for both ends and
+    # several turns, then prefer strong motion away from already selected poses.
+    budget, limit = (12000, 24) if numbers is None else (6400, 16)
+    remaining = budget - len(compact(result))
+    spacing = max(3, len(visible) / limit)
+    distance = dict.fromkeys(scores, spacing)
+    ends = [min(scores), max(scores)] if scores else []
+    while scores and len(result['poses']) < limit:
+        n = ends.pop(0) if ends else max(scores, key=lambda f: scores[f] * (.35 + .65 * distance[f] / spacing))
+        del scores[n]
+        selected = []
+        for key in ranked[n]:
+            person = [key, frames[n][key]]
+            if len(compact([n, selected + [person]])) + 1 <= min(remaining, budget // 6):
+                selected.append(person)
+        if not selected:
+            break
+        result['poses'].append([n, selected])
+        remaining -= len(compact([n, selected])) + 1
+        for other in scores:
+            distance[other] = min(distance[other], abs(n - other))
+    result['poses'].sort()
+    return compact(result)
+
+
+def _direct_poses(row, width, height):
+    from .motion_alignment import MIN_CONFIDENCE
+
+    ids = [p['id'] for p in row['people']]
+    poses = {}
+    for person in row['people']:
+        key = person['id']
+        if (person.get('ambiguous') or ids.count(key) != 1 or person.get('box_source') == 'interpolated'
+                or person.get('detection_confidence', 1) < .5):
+            continue
+        points = {name: [round(j['x']), round(j['y']), round(j['confidence'], 2)]
+                  for name, j in person['joints'].items()
+                  if j.get('source', 'pose') == 'pose' and MIN_CONFIDENCE <= j['confidence'] <= 1
+                  and j['x'] is not None and j['y'] is not None and 0 <= j['x'] < width and 0 <= j['y'] < height
+                  and not name.endswith(('_ear', '_eye'))}
+        if points:
+            poses[key] = points
+    return poses
+
+
+def _motion_rank(people, before, after, scale):
+    """Rank direct observations by continuity, joint reversals and nearby moving hands."""
+    stable = people.keys() & (before.keys() | after.keys())
+    hands = [(key, point[:2]) for key in stable for name, point in people[key].items() if name.endswith('_wrist')]
+    near = {key for key, hand in hands for other, point in hands
+            if key != other and math.dist(hand, point) < .08 * scale}
+    motion = {}
+    for key, points in people.items():
+        left, right = before.get(key, {}), after.get(key, {})
+        # Twice the displacement from a straight path peaks at a reversal.
+        turn = max((math.hypot(*(left[k][i] + right[k][i] - 2 * points[k][i] for i in (0, 1)))
+                    for k in points.keys() & left.keys() & right.keys()), default=0)
+        # A stationary actor can hide another person's entrance from a frame-level detector.
+        edge = before and after and (key in before) != (key in after)
+        both_wrists = 'left_wrist' in points and 'right_wrist' in points
+        motion[key] = min(4, turn / (.04 * scale)) + (key in near) + (5 if edge and both_wrists else 0)
+    ranked = sorted(people, key=lambda k: (k not in stable, -motion[k], -len(people[k]), k))
+    group = min(3, max(0, len(stable) - 1))
+    return 1 + max(motion.values()) + .75 * group, ranked
 
 
 def projection_context(worker, numbers):
@@ -183,6 +258,8 @@ def invoke(worker, phase, prompt, images, role="白模制作员"):
     try:
         return json.loads(text)
     except ValueError as exc:
+        if worker.request.get('local_batch') and phase.startswith('codex-self-review-'):
+            raise EngineeringValidationError(f'自检分段 {phase} 返回的 JSON 无效，详见 {receipt.name}') from exc
         raise RuntimeError(f"{role}返回的 JSON 不完整，详见 {receipt.name}") from exc
 
 
@@ -215,18 +292,54 @@ def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
 
 
+def normalize_parts(objects):
+    """Keep the names of keyed group parts when converting them to the compiler's ordered lists."""
+    def normalize(name, spec):
+        if not isinstance(name, str) or not name.strip() or not isinstance(spec, dict):
+            raise EngineeringValidationError(f'无效的场景物件或部件名称 {name!r}')
+        if 'parts' not in spec:
+            return
+        parts = spec['parts']
+        if isinstance(parts, dict):
+            ordered = []
+            for label, part in parts.items():
+                if not isinstance(part, dict) or part.get('name', label) != label:
+                    raise EngineeringValidationError(f'{name} 的部件 {label} 类型无效或名称冲突')
+                ordered.append(dict(part, name=label))
+            spec['parts'] = parts = ordered
+        if not isinstance(parts, list):
+            raise EngineeringValidationError(f'{name} 的 parts 必须为部件数组')
+        for index, part in enumerate(parts, 1):
+            if not isinstance(part, dict) or part.get('kind') not in ('group', 'box', 'sphere', 'cylinder', 'cone'):
+                raise EngineeringValidationError(f'{name} 的第 {index} 个部件类型无效')
+            normalize(part.get('name', str(index)), part)
+
+    for name, spec in objects.items():
+        normalize(name, spec)
+
+
 def first_pass(worker, old, phase, instruction):
     frames = Frames(worker, False)
-    numbers = sorted({1, worker.count, *range(1, worker.count + 1, max(1, worker.count // 32)),
-                      *(shot[k] for shot in old['shots'] for k in ('start', 'end'))})
+    if worker.count <= SEGMENT_LIMIT:
+        numbers = range(1, worker.count + 1)
+        scope = ('附图覆盖全部源帧。本次同时完成布局与动作关键帧，按转折、接触、交接和停顿设键。'
+                 '用 uv 和 screen_h 或 depth 定位，执行端负责投影换算。省略不变字段，约 2400 token。')
+    else:
+        numbers = sorted({1, worker.count, *range(1, worker.count + 1, max(1, worker.count // 32)),
+                          *(shot[k] for shot in old['shots'] for k in ('start', 'end'))})
+        scope = ('本次只做全片布局。每轨先写首帧和关键转折，约 2000 token。'
+                 '程序稍后按连续帧分段补充动作，只能细化已有轨道，不能增补人物。')
     pictures = sheets(worker.root, frames, paired=False, numbers=numbers, prefix='overview')
     reference = Path(__file__).with_name("skills") / "movie-shot-workflow/references/镜头表.md"
     schema = reference.read_text(encoding="utf-8").split("- 复杂场景")[0]
     prompt = f"""你是白模制作员，禁止执行任何工具、读写文件或委派。直接根据本次提供的图像和数据独立定稿。
 按原片概览搭建镜头、人物与关键道具。源片 {worker.count} 帧，帧率 {worker.timeline['fps']}，每格标有源帧号。
 用 JSON 对象返回，禁止代码块和省略号。格式 {{"action":"write","notes":"中文制作记录，含帧段、标定与残留偏差","plan":{{"objects":...,"shots":[...]}}}}。
-程序稍后另按连续帧分段细化动作。本轮只建可渲染的精简初稿，每镜每轨先写首帧和1至2个关键转折，
-优先给出主角、主要道具结构和机位。用 group 和 parts 表现复杂道具。控制在约 2000 token 内。不要使用图片贴片。{quality.L3_RULES}
+候选切点只供参考。遮挡、甩动、闪光、转身和快速运镜时，空间连续就保持同一镜头、机位轨迹和人物 ID。
+先建齐会入画的角色和关键道具，人物按身份固定配色，不随左右位置、遮挡或跟踪编号交换。保留进出画轨迹、前后层次、支撑面和动作转折。
+{scope}持续手持可挂接前臂，交接或抛接用独立轨道。静止段保持。{HAND_ACTIONS}
+优先把关键帧用于人物和交互物。保留支撑、遮挡、透视所需的几何，远景按主要轮廓合并，不逐个搭建装饰、文字和灯具。
+复杂物件用 group，parts 为数组，如 [{{"name":"floor","kind":"box","size":[8,8,0.1],"at":[0,0,-0.05]}}]。不要使用图片贴片。{quality.L3_RULES}
 {prompt_table()}
 {schema}
 候选镜头 {compact(old)}
@@ -240,12 +353,18 @@ def first_pass(worker, old, phase, instruction):
                 or not isinstance(candidate.get('objects'), dict) or not candidate['objects']
                 or not isinstance(candidate.get('shots'), list) or not candidate['shots']):
             raise EngineeringValidationError('镜头表缺少场景物件或镜头')
+        normalize_parts(candidate['objects'])
         list(segments(candidate['shots'], worker.count))
+        for shot in candidate['shots']:
+            try:
+                contact_checks.handoff_ranges(shot, candidate['objects'])
+            except ValueError as exc:
+                raise EngineeringValidationError(str(exc)) from exc
 
     return checked_call(worker, phase + '-layout', prompt, pictures, validate)
 
 
-def segments(shots, count, limit=112):
+def segments(shots, count, limit=SEGMENT_LIMIT):
     expected = 1
     for shot in shots:
         if not isinstance(shot, dict):
@@ -280,6 +399,21 @@ def sample_track(track, start, end):
     before = [key for key in track if key['f'] < start]
     after = [key for key in track if key['f'] > end]
     return before[-1:] + inside + after[:1]
+
+
+def segment_handoffs(shot, objects, start, end, ranges):
+    """Replace only this segment's ownership, preserving both sides of spanning grips."""
+    try:
+        contact_checks.handoff_ranges(dict(shot, start=start, end=end, handoffs=ranges), objects)
+    except ValueError as exc:
+        raise EngineeringValidationError(str(exc)) from exc
+    result = list(ranges)
+    for row in shot.get('handoffs', []):
+        if row['start'] < start:
+            result.append(dict(row, end=min(start - 1, row['end'])))
+        if row['end'] > end:
+            result.append(dict(row, start=max(end + 1, row['start'])))
+    return sorted(result, key=lambda row: row['start'])
 
 
 def apply_changes(shot, start, end, answer, *, check_only=False):
@@ -402,23 +536,50 @@ def frame_ranges(numbers):
 
 def risk_frames(worker):
     contacts = worker.stage / 'contacts.json'
-    priority, required = [], set()
+    peaks, errors, uncertain, required = [], [], [], set()
     if contacts.is_file():
         report = media.read_json(contacts)
         for row in report.get('unresolved', []):
-            priority.append((row['start'] + row['end']) // 2)
             required.update(range(row['start'], row['end'] + 1))
-        priority.extend(report.get('peak_frames', []))
-        priority.extend(report.get('focus_frames', []))
+            peaks.append(next((n for n in report.get('peak_frames', []) if row['start'] <= n <= row['end']),
+                              (row['start'] + row['end']) // 2))
+        peaks.extend(report.get('peak_frames', []))
+        peaks.extend(report.get('focus_frames', []))
+    tracking = worker.root / 'motion/report.json'
+    if tracking.is_file():
+        uncertain.extend(row['focus'] for row in media.read_json(tracking).get('issues', [])
+                         if row['kind'] in ('identity', 'crowd_limit'))
     alignment = worker.root / 'motion/alignment.json'
     if alignment.is_file():
         data = media.read_json(alignment)
         if data.get('source_sha256') != worker.timeline['source_sha256']:
             raise ValueError('关节投影与当前原片不一致')
         threshold = .05 * min(worker.timeline['display_size'])
-        priority.extend(row['frame'] for row in sorted(data['samples'], key=lambda item: -item['median_px'])
-                        if row['median_px'] >= threshold)
-    return list(dict.fromkeys(priority)), neighbours(required, worker.count)
+        errors.extend(row['frame'] for row in sorted(data.get('samples', []), key=lambda item: -item['median_px'])
+                      if row['median_px'] >= threshold)
+        uncertain.extend(data.get('risk_frames', []))
+    return (peaks, errors, uncertain), neighbours(required, worker.count)
+
+
+def focus_frames(priority, numbers):
+    """Share three detail strips across risks in this batch. Each covers its neighbours too."""
+    visible = set(numbers)
+    spacing = max(3, len(visible) // 8)
+    focus = []
+    while len(focus) < 3:
+        before = len(focus)
+        for group in priority:
+            candidates = [n for n in group if n in visible]
+            if not candidates:
+                continue
+            selected = next((n for n in candidates if all(abs(n - f) >= spacing for f in focus)), candidates[0])
+            focus.append(selected)
+            visible.difference_update(range(selected - 2, selected + 3))
+            if len(focus) == 3:
+                break
+        if len(focus) == before:
+            break
+    return focus
 
 
 def blocking_issues(answer, start, end):
@@ -443,7 +604,8 @@ def blocking_issues(answer, start, end):
 def refine(worker, phase, plan, instruction):
     reviewing = phase == 'codex-self-review'
     paired = reviewing or (phase == 'codex-visual-repair' and draft_review.current(worker.stage))
-    final = reviewing and '本轮只复核' in instruction
+    single_pass = reviewing and worker.request.get('local_batch', False)
+    final = single_pass or (reviewing and '本轮只复核' in instruction)
     priority, required = risk_frames(worker) if paired else ([], set())
     scope, snapshot, targeted = None, None, None
     if reviewing:
@@ -463,11 +625,14 @@ def refine(worker, phase, plan, instruction):
         for shot, numbers in batches:
             start, end = numbers[0], numbers[-1]
             tag = f'{phase}-{start:05}-{end:05}'
-            focus = [n for n in priority if n in numbers][:3]
+            focus = focus_frames(priority, numbers) if paired else []
             detail = paired and len(numbers) <= 6
             if focus and not detail:
                 frames.focus = {n for f in focus for n in (f - 1, f, f + 1) if n in numbers}
-            images = sheets(worker.root, frames, paired=paired, numbers=numbers, prefix=tag, detail=detail)
+            # Source context may overlap. The writable frame ranges never do.
+            visible = numbers if paired or scope is not None else range(max(shot['start'], start - 2),
+                                                                        min(shot['end'], end + 2) + 1)
+            images = sheets(worker.root, frames, paired=paired, numbers=visible, prefix=tag, detail=detail)
             if frames.focus:
                 images += sheets(worker.root, frames, paired=True, numbers=sorted(frames.focus),
                                  prefix=tag + '-detail', detail=True)
@@ -485,9 +650,15 @@ def refine(worker, phase, plan, instruction):
         samples = {name: sample_track(keys, start, end) for name, keys in tracks.items()}
         dense = [name for name, keys in tracks.items() if len(keys) == shot['end'] - shot['start'] + 1]
         mode = ('每格上为原片，下为白模。逐帧核对可见穿模、接触、位置、朝向、裁切、遮挡及动作连续性。'
-                if paired else '原片连续帧。按动作、转向和接触点细化当前初稿，补足关键帧，警惕长时间静止。')
+                if paired else '原片连续帧。范围外相邻帧只供衔接参考。逐人核对身份、前后遮挡、出入画和支撑脚。'
+                               '按同一镜头的运镜细化转向、接触、交接和停顿，动作跨段时核对两端速度及重心，避免换人或跳变。')
         if focus:
             mode += f'重点对照 F{compact(focus)} 及相邻画面。算法提示只用来定位，凭可见差异判断。'
+        if phase == 'codex':
+            mode += HAND_ACTIONS + ('如有明确交接，补充本段全部持物时间。可在 patch 中单独给出 handoffs 数组或同时修改 changes，'
+                     '例 [{"object":"物件ID","actor":"人物ID","side":"R","start":起帧,"end":末帧}]。'
+                     '仅无挂接的独立单件小道具，各边不超过 0.4 米。角色自身 L/R，同时最多两手。'
+                     f"当前镜头持物声明 {compact(shot.get('handoffs', []))}。")
         if final:
             response = '''本轮只复核，禁止改动轨道。确实存在明显穿模、角色缺失、严重动作错位等影响交付的问题，必须阻断，返回
 {"action":"block","notes":"严重可见问题","issues":[{"start":起帧,"end":末帧,"source":"原片可见现象","difference":"白模具体可见偏差或量化差值","fix":"本段修正措施"}]}。
@@ -513,6 +684,8 @@ def refine(worker, phase, plan, instruction):
 
         def validate(answer):
             check_notes(answer)
+            if 'handoffs' in answer and (phase != 'codex' or answer.get('action') != 'patch'):
+                raise EngineeringValidationError('仅连续帧制作时可修改持物声明')
             if final and answer.get('action') == 'block':
                 for row in blocking_issues(answer, start, end):
                     if any(n not in numbers for n in range(row['start'], row['end'] + 1)):
@@ -520,6 +693,10 @@ def refine(worker, phase, plan, instruction):
                 return
             if answer.get('issues') or answer.get('severity') in ('serious', 'critical', 'severe', 'block'):
                 raise EngineeringValidationError('有严重偏差时不得放行，请按本轮要求返回修正或阻断')
+            if 'handoffs' in answer:
+                segment_handoffs(shot, plan['objects'], start, end, answer['handoffs'])
+                if answer.get('changes', {}) == {}:
+                    return
             if final and answer.get('action') != 'pass':
                 raise EngineeringValidationError('最后一轮复核只接受 pass 或含可见证据的 block')
             apply_changes(shot, start, end, answer, check_only=True)
@@ -530,6 +707,8 @@ def refine(worker, phase, plan, instruction):
         try:
             return checked_call(worker, tag, prompt, images, validate)
         except EngineeringValidationError as exc:
+            if single_pass:
+                raise
             retry = prompt + f'\n上次分段答复不符合镜头约束，请仅修正本段。原因是 {exc}'
             return checked_call(worker, tag + '-fix', retry, images, validate)
 
@@ -550,8 +729,11 @@ def refine(worker, phase, plan, instruction):
     notes, pending = [], set()
     for (shot, numbers), answer in zip(batches, answers, strict=True):
         if answer['action'] == 'patch':
-            apply_changes(shot, numbers[0], numbers[-1], answer)
-            pending.update(key['f'] for track in answer['changes'].values() for key in track)
+            if 'handoffs' in answer:
+                shot['handoffs'] = segment_handoffs(shot, plan['objects'], numbers[0], numbers[-1], answer['handoffs'])
+            if answer.get('changes'):
+                apply_changes(shot, numbers[0], numbers[-1], answer)
+                pending.update(key['f'] for track in answer['changes'].values() for key in track)
         notes.append(f"{frame_ranges(numbers)} {answer['notes']}")
     if reviewing and scope is not None and len(scope) < worker.count:
         notes.append(f'复用已核对且画面一致的 {worker.count - len(scope)} 帧，本轮核对 {len(scope)} 帧。')
@@ -575,14 +757,20 @@ def author(worker, phase, instruction):
     notes = []
     if phase == 'codex' and plan.get('objects'):
         # Existing work still goes through compilation, comparison and the author's review.
+        normalize_parts(plan['objects'])
+        if plan != media.read_json(path):
+            atomic_json(path, plan)
         return
+    if phase == 'codex-self-review' and not plan.get('objects'):
+        raise EngineeringValidationError('自检时缺少镜头表物件，禁止重新起稿')
     if not plan.get('objects') or phase == 'codex-repair':
         result = first_pass(worker, plan, phase, instruction)
         plan = result['plan']
         notes.append(result['notes'])
-    if worker.count > 24 or phase in ('codex-self-review', 'codex-visual-repair'):
+    if worker.count > SEGMENT_LIMIT or phase in ('codex-self-review', 'codex-visual-repair'):
         notes.extend(refine(worker, phase, plan, instruction))
-    if plan != media.read_json(path):
+    readonly = phase == 'codex-self-review' and worker.request.get('local_batch')
+    if not readonly and plan != media.read_json(path):
         atomic_json(path, plan)
     with (worker.stage / '制作记录.md').open('a', encoding='utf-8') as record:
         record.write(f'\n白模制作员 · {phase}\n' + '\n'.join(notes) + '\n')

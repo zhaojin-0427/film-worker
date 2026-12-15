@@ -46,6 +46,39 @@ def key(ob, f, position):
                                     timeout=90, encoding='utf-8', errors='replace')
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_grouped_floor_world_height_motion_and_explicit_overrides(self):
+        self.run_blender('''
+hall = prop('hall', dict(kind='group', parts=[dict(name='floor', kind='box',
+            size=(10, 10, .2), at=(0, 0, -.06))]), scene.collection)
+objects['hall'] = hall
+floor = hall.children[0]
+floor.name = 'hall · floor.001'
+key(hall, 1, (0, 0, .01))
+key(hall, 10, (0, 0, .1))
+scene.frame_set(4, subframe=.5)
+before = audit_support(scene, parts, 1, 10, objects=objects)
+assert before['ground'] == dict(source='mesh', object=floor.name), before
+assert abs(before['max_penetration_m'] - .14) < 1e-5
+for z in (None, -.1, .08):
+    explicit = audit_support(scene, parts, 1, 10, objects=objects, support={'actor': {'ground_z':z}})
+    assert explicit['ground']['source'] == ('disabled' if z is None else 'explicit')
+    assert abs(explicit['max_penetration_m'] - max(0., z or 0.)) < 1e-5
+other = box('ground', (0,0,-.1), (4,4,.2))
+assert audit_support(scene, parts, 1, 10)['ground']['source'] == 'unavailable'
+other.hide_render = True
+for f, angle in ((1,0), (5,10), (10,0)):
+    key_rotation(hall, rotation((angle,0,0)), f)
+assert audit_support(scene, parts, 1, 10)['ground']['source'] == 'unavailable'
+key_rotation(hall, rotation((0,0,0)), 5)
+result = repair_support(scene, parts, 1, 10, objects=objects)
+assert result['after']['contacts'] == [], result
+assert scene.frame_current == 4 and scene.frame_subframe == .5
+for frame in range(1, 11):
+    scene.frame_set(frame)
+    top = max((floor.matrix_world @ v.co).z for v in floor.data.vertices)
+    assert abs(root.location.z - top) < 1e-5, (frame, top, root.location.z)
+''')
+
     def test_shin_floor_and_foot_lock_preserve_jump_and_attachments(self):
         self.run_blender('''
 for f in range(1, 11):
@@ -182,4 +215,72 @@ key(other, 2, (0., 1., 0.))
 hits = between(scene, cast, 1, 2)
 assert hits and all(h['frame'] == 1 for h in hits), hits
 assert any(h['a'].endswith('torso') and h['b'].endswith('torso') and h['severe'] for h in hits)
+''')
+
+    def test_cast_run_preserves_planting_and_fades_without_third_party_contacts(self):
+        self.run_blender('''
+from contact_cast import between, repair_cast
+other, second = actor('second', dict(palette_role='second'), scene.collection, here / 'assets/基础模型.blend')
+third, extra = actor('third', dict(palette_role='third'), scene.collection, here / 'assets/基础模型.blend')
+cast = {'actor': parts, 'second': dict(second, root=other), 'third': dict(extra, root=third)}
+scene.camera.location = (0,-4,1)
+for f in range(1, 11):
+    key(other, f, (0., .23 if f in (5, 6) else .3, 0.))
+    key(third, f, (0., .47 if f in (5, 6) else .6, 0.))
+scene.frame_set(3, subframe=.25)
+original = capture(scene)
+before = between(scene, cast, 1, 10)
+assert {hit['frame'] for hit in before} == {5,6}
+assert all(hit['severe'] for hit in before)
+changes = repair_cast(scene, cast, 1, 10, before, camera=scene.camera, planted={'actor':{2,3}})
+assert set(changes) == {'second', 'third'}, changes
+assert not between(scene, cast, 1, 10)
+assert not repair_cast(scene, cast, 1, 10, [], camera=scene.camera)
+assert scene.frame_current == 3 and scene.frame_subframe == .25
+assert_unchanged(scene, original)
+for name, ob, normal, close in (('second',other,.3,.23), ('third',third,.6,.47)):
+    shifts = []
+    for f in range(1,11):
+        scene.frame_set(f)
+        assert root.location.length < 1e-6
+        delta = ob.location - Vector((0,close if f in (5,6) else normal,0))
+        assert abs(delta.z) < 1e-6 and abs(delta.x) < .002 and delta.length <= .050001, delta
+        shifts.append(delta.y)
+    assert abs(shifts[0]) < 1e-6 and abs(shifts[-1]) < 1e-6
+    assert abs(shifts[4]-shifts[5]) < 1e-6 and 0 < shifts[1] < shifts[2] < shifts[3] < shifts[4]
+    assert changes[name]['corrected_numbers'] == list(range(2,10))
+''')
+
+    def test_cast_report_protects_props_and_keeps_unresolvable_depth(self):
+        self.run_blender('''
+from contact_cast import between
+from contact_checks import solve
+other, second = actor('second', dict(palette_role='second'), scene.collection, here / 'assets/基础模型.blend')
+objects['second'] = other
+held = box('held', (0,-.12,1), (.03,.03,.03))
+scene.camera.location = (0,-4,1)
+scene.frame_end = 24
+for f in (1,24):
+    for obj in (*limbs.values(), *second.values()):
+        key_rotation(obj, rotation((0,0,0)), f)
+for f in range(1, 25):
+    key(other, f, (0., .23 if f == 6 else .06 if f == 19 else .3, 0.))
+plan = {'shots':[dict(start=1, end=24, support={'actor':dict(held=['held'])})]}
+args = (scene, plan, {1:objects}, {1:{'actor':limbs, 'second':second}}, {1:scene.camera}, {'pts':list(range(24))})
+report = solve(*args)
+json.dumps(report, allow_nan=False)
+first, last = [row['support'] for row in report['actors']]
+assert {c['frame'] for c in first['before']['contacts'] if c.get('between_actors')} == {6, 19}
+assert 'cast' not in first and 6 in last['cast']['corrected_numbers']
+assert last['cast']['max_shift_m'] <= .05
+assert report['unresolved'] and {r['start'] for r in report['unresolved']} == {19}
+cast = {'actor':parts, 'second':dict(second, root=other)}
+hits = between(scene, cast, 1, 24)
+assert first['after']['contacts'] == [dict(hit, between_actors=True) for hit in hits]
+assert first['after']['max_penetration_m'] > .1
+for f in range(1,25):
+    scene.frame_set(f)
+    assert root.location.length < 1e-6 and (held.location - Vector((0,-.12,1))).length < 1e-6
+    if f == 19:
+        assert abs(other.location.y - .06) < 1e-6
 ''')

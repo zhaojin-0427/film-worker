@@ -11,16 +11,17 @@ class MetricsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             folder = Path(raw)
             log = folder / 'call.log'
-            log.write_bytes(b'tokens used\r\n24,001\r\n')
+            log.write_bytes(b'tokens used\r\n24,001\r\n' + b'x' * 32000)
             with ThreadPoolExecutor(max_workers=2) as pool:
-                list(pool.map(lambda _: job_metrics.record_call(folder, 'self_review', log), range(4)))
+                list(pool.map(lambda _: job_metrics.record_call(folder, 'codex-self-review-00001-00004', log), range(4)))
             log.write_text('missing usage')
-            job_metrics.record_call(folder, 'self_review', log)
+            job_metrics.record_call(folder, 'codex-layout', log)
             job_metrics.record(folder, repairs=1, seconds={'render': 2})
             job_metrics.record(folder, seconds={'render': 1.5})
             saved = job_metrics.snapshot(folder)
             self.assertEqual(saved['known_tokens'], 96004)
             self.assertEqual(saved['calls'], 5)
+            self.assertEqual(saved['self_review_calls'], 4)
             self.assertEqual(saved['calls_without_usage'], 1)
             self.assertEqual(saved['seconds']['render'], 3.5)
             self.assertEqual(saved['repairs'], 1)

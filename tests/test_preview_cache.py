@@ -133,11 +133,20 @@ class DraftTests(unittest.TestCase):
 
         original = build()
         self.assertTrue(original)
+        draft.generate(self.stage, self.source, blender, 2, reuse_static=True)
+        stamp = media.read_json(self.stage / draft.STAMP)
+        self.assertGreater(stamp['reused_frames'], 0)
+        self.assertEqual(stamp['rendered_frames'] + stamp['reused_frames'], 8)
+        self.assertEqual(len(set(draft.pair_signatures(self.stage, 8))), 8)
+        frames = [media.frame_path(self.stage / draft.CACHE, n) for n in range(1, 9)]
+        optimized = [media.rgb(path).tobytes() for path in frames]
+        (self.stage / draft.STAMP).unlink()
         draft.generate(self.stage, self.source, blender, 2)
+        self.assertEqual(optimized, [media.rgb(path).tobytes() for path in frames])
         track[1]['at'][0] = .35
         changed = build()
         self.assertEqual([n for n, (a, b) in enumerate(zip(original, changed), 1) if a != b], [2, 3, 4])
-        draft.generate(self.stage, self.source, blender, 2)
+        draft.generate(self.stage, self.source, blender, 2, reuse_static=True)
         stamp = media.read_json(self.stage / draft.STAMP)
         self.assertEqual((stamp['rendered_frames'], stamp['reused_frames'], stamp['changed_frames']), (3, 5, [2, 3, 4]))
         camera[2]['lens'] = 50

@@ -15,9 +15,11 @@ from dataclasses import dataclass
 import numpy as np
 
 if __package__:
+    from .contact_checks import held_sides
     from .support_steps import plant
     from .support_solids import parse_solids, penetration
 else:
+    from contact_checks import held_sides
     from support_steps import plant
     from support_solids import parse_solids, penetration
 
@@ -45,22 +47,37 @@ def _vertices(mesh):
     return data.astype(float)
 
 
+def _flat_top(vertices, transform):
+    world = vertices @ transform.T
+    if not np.isfinite(world).all():
+        return False
+    z = world[:, 2]
+    levels = (z - z.min() < _EPS) | (z.max() - z < _EPS)
+    top = world[z.max() - z < _EPS]
+    return levels.all() and len(top) >= 3 and np.linalg.matrix_rank(top - top[0], tol=1e-5) == 2
+
+
+def _floor_name(ob):
+    return ob.type == 'MESH' and _name(ob.name.rsplit(' · ', 1)[-1]) in _FLOORS
+
+
 def _floor(objects):
-    # Auto-detect a single flat top. Multiple levels, stairs and slopes need
-    # an explicit declaration rather than an infinite plane at the wrong level.
-    floors = []
-    for ob in objects:
-        if ob.type != 'MESH' or _name(ob.name) not in _FLOORS or ob.hide_render:
-            continue
-        if len(ob.data.vertices) == 0:
-            continue
-        p = _vertices(ob.data)
-        z = p @ np.asarray(ob.matrix_world)[2, :3]
-        levels = (z - z.min() < _EPS) | (z.max() - z < _EPS)
-        top = p[z.max() - z < _EPS]
-        if levels.all() and len(top) >= 3 and np.linalg.matrix_rank(top - top[0], tol=1e-5) == 2:
-            floors.append(ob)
-    return floors[0] if len(floors) == 1 else None
+    # The compiler names grouped props "hall · floor.001". A name alone
+    # cannot establish which level to use in a multi-level set.
+    floors = [ob for ob in objects if _floor_name(ob) and not ob.hide_render]
+    if len(floors) != 1:
+        return None
+    ob = floors[0]
+    if not len(ob.data.vertices) or ob.modifiers or ob.data.shape_keys:
+        return None
+    parent = ob.parent
+    while parent:
+        if parent.type != 'EMPTY' or any(c.type == 'MESH' and c.data.name.startswith('L3 torso')
+                                         for c in parent.children):
+            return None
+        parent = parent.parent
+    if _flat_top(_vertices(ob.data), np.asarray(ob.matrix_world)[:3, :3]):
+        return ob
 
 
 @dataclass
@@ -73,6 +90,7 @@ class _Links:
     floor: object
     solids: list
     grip_ik: bool
+    other_floors: tuple
 
 
 def _links(parts, objects, support):
@@ -108,11 +126,7 @@ def _links(parts, objects, support):
     if not isinstance(shoe_names, dict) or shoe_names.keys() - {'L', 'R'}:
         raise ValueError('shoes 应按 L、R 指定鞋物体名')
     shoes = {s: target(label) for s, label in shoe_names.items()}
-    held_names = options.get('held', {})
-    if isinstance(held_names, list) and all(isinstance(label, str) for label in held_names):
-        held_names = dict.fromkeys(held_names, 'both')
-    if not isinstance(held_names, dict) or any(s not in ('L', 'R', 'both') for s in held_names.values()):
-        raise ValueError('held 应为道具名称列表，或按道具名称指定 L、R、both')
+    held_names = held_sides(options.get('held', {}))
     held = {target(label): side for label, side in held_names.items()}
     # Never guess which performer owns a loose prop in a crowd.
     solo = not any(o != parts['torso'] and o.type == 'MESH' and
@@ -139,7 +153,10 @@ def _links(parts, objects, support):
     ik = options.get('grip_ik', True)
     if type(ik) is not bool:
         raise ValueError('grip_ik 应为布尔值')
-    return _Links(root, shoes, held, handles, ground, floor, solids, ik)
+    if floor and any(floor in ob.children_recursive for ob in (*shoes.values(), *held)):
+        floor, ground = None, dict(source='unavailable')
+    others = tuple(ob for ob in members if ob != floor and _floor_name(ob)) if floor else ()
+    return _Links(root, shoes, held, handles, ground, floor, solids, ik, others)
 
 
 def _tip(ob):
@@ -208,8 +225,11 @@ def _sample(scene, parts, links, start, end, editing):
     matrices = {ob: np.empty((n, 4, 4)) for ob in tracked}
     locations = {ob: np.empty((n, 3)) for ob in movable} if editing else {}
     to_local = {ob: np.empty((n, 3, 3)) for ob in locations if ob.parent}
+    visible = True
     for i, frame in enumerate(range(start, end + 1)):
         scene.frame_set(frame)
+        if links.floor and (links.floor.hide_render or any(not ob.hide_render for ob in links.other_floors)):
+            visible = False
         for ob, values in matrices.items():
             values[i] = ob.matrix_world
         for ob, values in locations.items():
@@ -218,8 +238,16 @@ def _sample(scene, parts, links, start, end, editing):
             values[i] = (ob.parent.matrix_world @ ob.matrix_parent_inverse).to_3x3().inverted()
     floor = np.full(n, -np.inf if links.ground.get('z') is None else links.ground['z'], dtype=float)
     if links.floor:
-        m = matrices[links.floor][:, 2]
-        floor = (m[:, :3] @ _vertices(links.floor.data).T).max(axis=1) + m[:, 3]
+        # Re-evaluate the parent's motion too. Vertical travel is supported;
+        # a platform that tips over requires explicit support for this shot.
+        m = matrices[links.floor]
+        vertices = _vertices(links.floor.data)
+        transforms, index = np.unique(m[:, :3, :3], axis=0, return_inverse=True)
+        if visible and np.isfinite(m).all() and all(_flat_top(vertices, t) for t in transforms):
+            levels = np.array([(vertices @ t[2]).max() for t in transforms])
+            floor = levels[index.reshape(-1)] + m[:, 2, 3]
+        else:
+            links.ground = dict(source='unavailable')
     bottom, shapes = {}, {}
     for key, group in meshes.items():
         shapes[key] = []
@@ -403,7 +431,7 @@ def audit_support(scene, parts, start, end, *, objects=None, support=None):
         scene.frame_set(original, subframe=subframe)
 
 
-def repair_support(scene, parts, start, end, *, objects=None, support=None, reference=None):
+def repair_support(scene, parts, start, end, *, objects=None, support=None, reference=None, planted=None):
     """Bake support translations and collision-checked, short two-hand repairs."""
     original, subframe = scene.frame_current, scene.frame_subframe
     try:
@@ -424,6 +452,8 @@ def repair_support(scene, parts, start, end, *, objects=None, support=None, refe
                     if target in moves:
                         moves[target][[f - start for f in ik_frames]] = 0.
         steps, sides, xy = _solution(scene, parts, links, track, moves)
+        if planted is not None:
+            planted.update((steps + start).tolist())
         changed = _write(start, track, moves)
         for f in ik_frames:
             changed[f - start] = True

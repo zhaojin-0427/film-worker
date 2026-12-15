@@ -79,6 +79,80 @@ class VisualPlanTest(unittest.TestCase):
         with self.assertRaises(EngineeringValidationError):
             list(visual_plan.segments(shots, 482))
 
+    def test_short_clip_uses_one_source_request_with_every_frame(self):
+        self.worker.request['local_batch'] = True
+        self.worker.count = visual_plan.SEGMENT_LIMIT
+        plan = self.stage / 'shot-plan.json'
+        media.write_json(plan, {'shots': [], 'objects': {}})
+        shot = dict(start=1, end=self.worker.count, description='交接', camera=[dict(f=1)], tracks={'A': [dict(f=1)]})
+        answer = dict(action='write', notes='核对全片', plan=dict(objects={'A': dict(kind='actor')}, shots=[shot]))
+        with (patch.object(visual_plan, 'sheets', return_value=[]) as sheets,
+              patch.object(visual_plan, 'invoke', return_value=answer) as calls):
+            visual_plan.author(self.worker, 'codex', '')
+        self.assertEqual(calls.call_count, 1)
+        self.assertIn('同时完成布局与动作', calls.call_args.args[2])
+        self.assertEqual(list(sheets.call_args.kwargs['numbers']), list(range(1, self.worker.count + 1)))
+        self.assertEqual(media.read_json(plan), answer['plan'])
+
+    def test_handoff_changes_are_bounded_and_cannot_clear_a_serious_issue(self):
+        objects = dict(A=dict(kind='actor'), B=dict(kind='actor'), card=dict(kind='box', size=[.10, .06, .01]))
+        a = dict(actor='A', side='L', object='card', start=1, end=12)
+        b = dict(actor='B', side='R', object='card', start=5, end=7)
+        shot = dict(start=1, end=12, description='递交', camera=[dict(f=1)], handoffs=[a],
+                    tracks={k: [dict(f=1)] for k in objects})
+        expected = [dict(a, end=4), b, dict(a, start=8)]
+        self.assertEqual(visual_plan.segment_handoffs(shot, objects, 5, 7, [b]), expected)
+        self.assertEqual(visual_plan.segment_handoffs(shot, objects, 5, 7, []), expected[::2])
+        for bad in ([a], [dict(b, end=8)], [b, b], 'none'):
+            with self.subTest(bad=bad), self.assertRaises(EngineeringValidationError):
+                visual_plan.segment_handoffs(shot, objects, 5, 7, bad)
+        self.worker.count = 12
+        answer = dict(action='patch', notes='改变持物手', handoffs=[b])
+        plan = dict(objects=objects, shots=[shot])
+        with (patch.object(visual_plan, 'sheets', return_value=[]),
+              patch.object(visual_plan, 'invoke', return_value=dict(answer, severity='severe')) as invoke):
+            with self.assertRaisesRegex(EngineeringValidationError, '严重偏差'):
+                visual_plan.refine(self.worker, 'codex', plan, '')
+            self.assertEqual(shot['handoffs'], [a])
+            invoke.return_value = answer
+            visual_plan.refine(self.worker, 'codex', plan, '')
+            self.assertEqual(shot['handoffs'], [b])
+
+    def test_group_parts_keep_names_order_and_shot_tracks_when_resuming(self):
+        parts = {'floor': dict(kind='box', size=[6, 3, .1]), 'walls': dict(kind='group', parts={
+                 'wall': dict(kind='box', size=[3, .1, 2])})}
+        plan = dict(objects={'hall': dict(kind='group', parts=parts),
+                             'scarf': dict(kind='group', parts={'tip': dict(kind='sphere')})},
+                    shots=[dict(tracks={'hall': [dict(f=1, at=[1, 0, 0])]})])
+        path = self.stage / 'shot-plan.json'
+        media.write_json(path, plan)
+        with patch.object(visual_plan, 'invoke', side_effect=AssertionError('do not re-author')):
+            visual_plan.author(self.worker, 'codex', '')
+            normalized = media.read_json(path)
+            self.assertEqual(normalized['shots'], plan['shots'])
+            hall = normalized['objects']['hall']['parts']
+            self.assertEqual([part['name'] for part in hall], ['floor', 'walls'])
+            self.assertEqual(hall[1]['parts'][0]['name'], 'wall')
+            self.assertEqual(normalized['objects']['scarf']['parts'], [dict(name='tip', kind='sphere')])
+            visual_plan.author(self.worker, 'codex', '')
+            self.assertEqual(media.read_json(path), normalized)
+        for bad in [{'floor': dict(name='wall', kind='box')}, {'floor': 3}, ['floor'], {'': dict(kind='box')}]:
+            with self.subTest(parts=bad), self.assertRaises(EngineeringValidationError):
+                visual_plan.normalize_parts({'hall': dict(kind='group', parts=bad)})
+
+    def test_motion_edges_share_read_only_neighbours_but_stop_at_cuts(self):
+        self.worker.count = 120
+        plan = dict(objects={'A': dict(kind='actor')}, shots=[
+            dict(start=a, end=b, description='连续动作', tracks={'A': [dict(f=a)]}, camera=[dict(f=a)])
+            for a, b in [(1, 114), (115, 120)]])
+        with (patch.object(visual_plan, 'sheets', return_value=[]) as sheets,
+              patch.object(visual_plan, 'motion_context', return_value=''),
+              patch.object(visual_plan, 'invoke', return_value=dict(action='pass', notes='已核对')) as calls):
+            visual_plan.refine(self.worker, 'codex', plan, '')
+        self.assertEqual([list(c.kwargs['numbers']) for c in sheets.call_args_list],
+                         [list(range(1, 60)), list(range(56, 115)), list(range(115, 121))])
+        self.assertIn('范围 F58 至 F114', calls.call_args_list[1].args[2])
+
     def test_segment_patch_retains_pose_and_never_changes_neighbours(self):
         track = [dict(f=1, pose={"head": [2, 1, 0], "shin.L": [1, 2, 3]}), dict(f=4, rot=[0, 0, 55])]
         shot = dict(camera=[dict(f=1)], tracks={"A": track})
@@ -176,6 +250,34 @@ class VisualPlanTest(unittest.TestCase):
         frames.decoded = iter([object()] * 4)
         with self.assertRaisesRegex(EngineeringValidationError, '超出'):
             frames.finish()
+
+    def test_one_pass_review_reuses_only_completed_segments_after_transport_timeout(self):
+        plan = self.paired_fixture()
+        self.worker.request['local_batch'] = True
+        plan['shots'] = [dict(start=a, end=b, description='演员', camera=[dict(f=a)], tracks={'A': [dict(f=a)]})
+                         for a, b in [(1, 6), (7, 14)]]
+        ok = dict(action='pass', notes='画面核对通过')
+        with patch.object(visual_plan, 'invoke', side_effect=[ok, RuntimeError('timeout'), ok]) as calls:
+            with self.assertRaisesRegex(RuntimeError, 'timeout'):
+                visual_plan.refine(self.worker, 'codex-self-review', plan, '')
+            self.assertFalse((self.root / '.checked-pairs.json').exists())
+            visual_plan.refine(self.worker, 'codex-self-review', plan, '')
+        self.assertEqual([call.args[1] for call in calls.call_args_list], [
+            'codex-self-review-00001-00006', 'codex-self-review-00007-00014', 'codex-self-review-00007-00014'])
+        self.assertTrue(all('禁止改动轨道' in call.args[2] for call in calls.call_args_list))
+
+    def test_local_review_never_overwrites_external_edits(self):
+        plan = self.paired_fixture()
+        self.worker.request['local_batch'] = True
+        path = self.stage / 'shot-plan.json'
+
+        def edit(*args):
+            media.write_json(path, dict(plan, edited=True))
+            return dict(action='pass', notes='核对完毕')
+
+        with patch.object(visual_plan, 'invoke', side_effect=edit):
+            visual_plan.author(self.worker, 'codex-self-review', '')
+        self.assertTrue(media.read_json(path)['edited'])
 
     def test_final_review_blocks_visible_severe_residual_and_cannot_be_record_only(self):
         self.paired_fixture(3)

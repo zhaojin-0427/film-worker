@@ -11,7 +11,7 @@ from unittest.mock import patch
 from film_worker.motion import analyze_motion
 from film_worker.motion_pose import JOINTS, MotionUnavailable, model_bytes, unknown
 from film_worker.motion_qc import inspect_tracks, review_frames, solve_ik
-from film_worker.motion_tracking import GapRepair, IdTracker, flow_bridge
+from film_worker.motion_tracking import MAX_HISTORIES, GapRepair, IdTracker, flow_bridge
 from film_worker.protocol import digest
 
 
@@ -61,6 +61,65 @@ class MotionTests(unittest.TestCase):
         q = person(80, None)
         tracker.assign([q], .8)
         self.assertEqual(q["id"], 4)
+
+    def test_assignment_does_not_steal_another_detections_only_track(self):
+        for reverse in (True, False):
+            tracker = IdTracker()
+            tracker.assign([person(20, None), person(48, None)], 0)
+            a, b = person(8, None), person(30, None)
+            # B is closest to track 1, but only B can continue track 2.
+            tracker.assign([b, a] if reverse else [a, b], .03)
+            self.assertEqual((a["id"], b["id"]), (1, 2))
+            self.assertFalse(a.get("ambiguous") or b.get("ambiguous"))
+
+    def test_merged_crossing_does_not_change_velocity_history(self):
+        tracker = IdTracker()
+        tracker.assign([person(0, None), person(40, None)], 0)
+        tracker.assign([person(10, None), person(30, None)], .03)
+        merged = person(20, None)
+        tracker.assign([merged], .06)
+        self.assertTrue(merged["ambiguous"])
+        self.assertNotIn(merged["id"], tracker.histories)
+        self.assertEqual([h[-1][0] for h in tracker.histories.values()], [.03, .03])
+        a, b = person(30, None), person(10, None)
+        tracker.assign([b, a], .09)
+        self.assertEqual((a["id"], b["id"]), (1, 2))
+
+    def test_competing_detections_are_all_uncertain_including_unmatched(self):
+        tracker = IdTracker()
+        tracker.assign([person(10, None)], 0)
+        people = [person(10, None) for _ in range(3)]
+        tracker.assign(people, .03)
+        self.assertTrue(all(p.get("ambiguous") for p in people))
+        self.assertEqual(len({p["id"] for p in people}), 3)
+        self.assertEqual(set(tracker.histories), {1})
+
+    def test_equal_global_assignments_are_uncertain_even_without_local_ties(self):
+        tracker = IdTracker()
+        tracker.assign([person(10, None), person(25, None)], 0)
+        people = [person(15, None), person(20, None)]
+        with patch("film_worker.motion_tracking._match_cost", side_effect=[.11, .21, .25, .35]):
+            tracker.assign(people, .03)
+        self.assertTrue(all(p.get("ambiguous") for p in people))
+        self.assertEqual(set(tracker.histories), {1, 2})
+
+    def test_weak_evidence_after_occlusion_cannot_claim_a_track(self):
+        tracker = IdTracker()
+        tracker.assign([person(20, None), person(50, None)], 0)
+        tracker.assign([], .03)
+        weak = person(15, None)
+        weak["joints"].update({k: unknown() for k in JOINTS[7:]})
+        tracker.assign([weak], .06)
+        self.assertTrue(weak["ambiguous"])
+        self.assertNotIn(weak["id"], tracker.histories)
+
+    def test_rapidly_changing_crowd_has_bounded_history(self):
+        tracker = IdTracker()
+        for frame in range(10):
+            people = [person(100 * (12 * frame + i), None) for i in range(12)]
+            tracker.assign(people, frame / 120)
+            self.assertLessEqual(len(tracker.histories), MAX_HISTORIES)
+            self.assertTrue(all(p["id"] in tracker.histories for p in people))
 
     def test_track_ambiguity_and_occlusion_are_flagged(self):
         tracker = IdTracker()
@@ -136,6 +195,11 @@ class MotionTests(unittest.TestCase):
         for r, image in zip([row(1, a), middle, row(3, c, shot=2)], frames):
             repair.add(r, image, (1., 1.))
         self.assertFalse(middle["people"])
+        repair = GapRepair()
+        middle = row(2, dict(person(key=5), ambiguous=True))
+        for r, image in zip([row(1, a), middle, row(3, c)], frames):
+            repair.add(r, image, (1., 1.))
+        self.assertEqual([p["id"] for p in middle["people"]], [5])
 
     @unittest.skipUnless(os.environ.get("FILM_WORKER_TEST_MOTION_VIDEO"), "requires local test video and models")
     def test_actual_local_inference(self):
