@@ -229,10 +229,13 @@ def lock_repeats(camera, shot, roots, joints, groups, tails=None):
     runs = _camera_runs(shot, groups)
     held = {f for a, b in runs.items() for f in range(a + 1, b + 1)}
     for name, holds in groups.items():
-        # Screen-space roots depend on the camera. Preserve both if a
-        # conflicting explicit key prevents the camera from being held.
+        # A moving camera keeps its calibrated roots. Only fill missing
+        # rotations here: re-keying authored quaternions can change rounding.
+        positions = {a: b for a, b in holds.items() if b in held}
+        omitted = {k['f'] for k in shot['tracks'][name] if k.get('pose') == {} and 'rot' not in k}
         rotations = holds | (tails or {}).get(name, {})
-        _hold_channels(roots[name], {a: b for a, b in holds.items() if b in held}, end, rotations=rotations)
+        root_rotations = {a: b for a, b in rotations.items() if b in held or b in omitted}
+        _hold_channels(roots[name], positions, end, rotations=root_rotations)
         for obj in joints[name].values():
             _hold_channels(obj, holds, end, rotations=rotations)
     if runs:

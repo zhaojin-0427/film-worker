@@ -2,8 +2,9 @@
 import copy
 import os
 import unittest
+from unittest.mock import patch
 
-from film_worker.support_hold import (_camera_runs, actor_holds, camera_holds, hold_pose_keys,
+from film_worker.support_hold import (_camera_runs, actor_holds, camera_holds, hold_pose_keys, lock_repeats,
                                       rotation_tails, source_holds)
 
 if __package__:
@@ -144,6 +145,18 @@ class HoldTests(unittest.TestCase):
         del shot['camera'][1]
         shot['tracks']['prop'] = [dict(f=3, uv=[.2, .3])]
         self.assertFalse(_camera_runs(shot, groups))
+
+    def test_authored_camera_only_fills_missing_root_rotations_in_mixed_holds(self):
+        start = dict(f=1, uv=[.4, .6], rot=[20, 0, 108], pose={'torso': [10, 0, 0]})
+        track = [start, dict(f=3, uv=start['uv'], rot=start['rot']), dict(start, f=4),
+                 dict(f=5, uv=start['uv'], pose={}), dict(f=6, uv=start['uv'], pose={})]
+        shot = dict(end=7, tracks={'a': track}, camera=[dict(f=f) for f in (1, 3, 4, 5, 6)])
+        holds = actor_holds([(k['f'], k) for k in track], {2: 1, 3: 1, 5: 4})
+        self.assertEqual(holds, {1: 3, 4: 5})
+        with patch('film_worker.support_hold._hold_channels') as bake:
+            lock_repeats(None, shot, {'a': 'root'}, {'a': {'torso': 'body'}}, {'a': holds}, {'a': {4: 6}})
+        bake.assert_any_call('root', {}, 7, rotations={4: 6})
+        bake.assert_any_call('body', holds, 7, rotations={1: 3, 4: 6})
 
     def test_crowd_limit_at_either_endpoint_or_interior_vetoes_the_whole_hold(self):
         camera, rows, size = samples()
