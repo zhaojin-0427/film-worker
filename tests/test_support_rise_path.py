@@ -54,6 +54,20 @@ class RisePathTests(unittest.TestCase):
         self.samples[:, 3, :3, 3] = self.samples[0, 7, :3, 3]
         self.assertIsNone(self.solve())
 
+    def test_fitted_wrist_can_clear_stationary_trunk_without_lifting_the_shoulder(self):
+        p = self.samples
+        p[:, 3, :3, 3] = [1., 1., 1.]
+        p[:, 6:8, 2, 3] -= np.linspace(0., .1, len(p))[:, None]
+        p[:, 8, :3, 3] = p[16, 7, :3, 3]
+        self.assertIsNone(self.solve())
+        self.assertIn((7, 8), contacts(self.shapes, p[16]))
+        t, local = _detour(p, self.shapes, 1., 6, 0., np.array([0., 0., -.28]), torso=True)
+        for i in range(len(p)):
+            trial, = _trial(p, 6, local[None], round(32 * t), i)
+            self.assertFalse(contacts(self.shapes, trial))
+            if i in (0, 32):
+                np.testing.assert_allclose(trial, p[i], atol=1e-6)
+
 
 @unittest.skipUnless(os.getenv('FILM_WORKER_TEST_MEDIA') == '1', 'requires local Blender')
 class RisePathBlenderTests(unittest.TestCase):

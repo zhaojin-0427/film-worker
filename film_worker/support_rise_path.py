@@ -1,4 +1,4 @@
-"""Clear the interpolated arm sweep into a confirmed recovery, keeping integer keys."""
+"""Clear interpolated arm sweeps while keeping the authored integer poses."""
 from itertools import pairwise
 from types import SimpleNamespace
 
@@ -27,12 +27,16 @@ def _trial(samples, j, choices, peak, index):
     return trials
 
 
-def _detour(samples, shapes, scale, j, floor, tip):
-    """Require actual forearm/leg penetration and a free, lifting arm."""
-    depths = np.maximum.reduce([_separation(shapes, samples, k, j + 1)[0].min(1) for k in range(4)])
+def _detour(samples, shapes, scale, j, floor, tip, *, torso=False):
+    """Require a clear pair of endpoints and actual penetration between them."""
+    if torso:
+        depths = _separation(shapes, samples, j + 1, 8)[0].min(1)
+    else:
+        if samples[-1, j, 2, 3] - samples[0, j, 2, 3] < .05 * scale:
+            return
+        depths = np.maximum.reduce([_separation(shapes, samples, k, j + 1)[0].min(1) for k in range(4)])
     peak = int(depths.argmax())
-    if (depths[peak] <= .0001 * scale or max(depths[0], depths[-1]) > -.001 * scale
-            or samples[-1, j, 2, 3] - samples[0, j, 2, 3] < .05 * scale):
+    if depths[peak] <= .0001 * scale or max(depths[0], depths[-1]) > -.001 * scale:
         return
     vertices = shapes[j + 1].vertices
     bottom = (samples[:, j + 1, 2, :3] @ vertices.T).min(1) + samples[:, j + 1, 2, 3]
@@ -62,17 +66,24 @@ def _detour(samples, shapes, scale, j, floor, tip):
     return peak / (len(samples) - 1), choices[cost.argmin()]
 
 
-def _linear(ob, frame):
+def _linear_edges(ob):
     from contact_solver import _curves
 
     curves = list(_curves(ob))
+    if len(curves) != 4:
+        return set()
+    edges = []
     for curve in curves:
         keys = curve.keyframe_points
         # Inserting a key can change neighbouring automatic Bezier handles.
-        if (any(p.interpolation != 'LINEAR' for p in keys)
-                or not any(l.co.x == frame and r.co.x == frame + 1 for l, r in pairwise(keys))):
-            return False
-    return len(curves) == 4
+        if any(p.interpolation != 'LINEAR' for p in keys):
+            return set()
+        edges.append({int(p.co.x) for p, q in pairwise(keys) if p.co.x % 1 == 0 and q.co.x == p.co.x + 1})
+    return set.intersection(*edges)
+
+
+def _linear(ob, frame):
+    return frame in _linear_edges(ob)
 
 
 def _insert(scene, joints, geometry, a, j, frame, solution, floor):
@@ -105,6 +116,54 @@ def _insert(scene, joints, geometry, a, j, frame, solution, floor):
             ob.keyframe_delete(data_path='rotation_quaternion', frame=at)
             return False
     return True
+
+
+def bridge_wrists(motion, scene, shot, objects, joints, fixed):
+    """Clear fitted wrists that cross a stationary actor's trunk between observations."""
+    from contact_cast import _movable
+    from contact_solver import _pose
+    from contact_support import _tip
+    from support_handoff import _editable
+
+    if shot.get('reaches') or shot.get('handoffs'):
+        return
+    current, sub = scene.frame_current, scene.frame_subframe
+    try:
+        for a, parts in joints.items():
+            root, links = objects[a], motion.links[a]
+            fitted = motion.changes.get(root.name, {})
+            if (not fitted or fitted.keys() - {'left_wrist', 'right_wrist'} or len(shot['tracks'][a]) != 1
+                    or root.name in fixed or links.ground.get('source') != 'explicit' or links.solids
+                    or links.held or links.shoes or not _movable(dict(parts, root=root))):
+                continue
+            floor = links.ground['z']
+            shapes, scale = motion.geometry[a]
+            changed = set()
+            for j, side in ((4, 'left_wrist'), (6, 'right_wrist')):
+                frames = set(fitted.get(side, ()))
+                upper, fore = parts[TAGS[j]], parts[TAGS[j + 1]]
+                if (not frames or set(upper.children) != {fore} or fore.children
+                        or any(any(ob.lock_rotation) or ob.lock_rotation_w or ob.rotation_mode != 'QUATERNION'
+                               or not _editable(ob) for ob in (upper, fore))):
+                    continue
+                for f in sorted(frames & _linear_edges(upper) & _linear_edges(fore)):
+                    if f + 1 not in frames:
+                        continue
+                    scene.frame_set(f, subframe=.5)
+                    middle = _pose(parts)
+                    if _separation(shapes, middle[None], j + 1, 8)[0].min() <= .0001 * scale:
+                        continue
+                    samples = []
+                    for i in range(33):
+                        scene.frame_set(f + i // 32, subframe=(i % 32) / 32)
+                        samples.append(_pose(parts))
+                    solution = _detour(np.stack(samples), shapes, scale, j, floor, _tip(fore), torso=True)
+                    if solution and _insert(scene, joints, motion.geometry, a, j, f, solution, floor):
+                        changed.add(f)
+            if changed:
+                fitted['wrist_arc'] = sorted(changed)
+    finally:
+        scene.frame_set(current, subframe=sub)
 
 
 def bridge_rise(motion, scene, shot, objects, joints, planted):

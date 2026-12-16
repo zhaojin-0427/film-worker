@@ -307,10 +307,12 @@ def solve(scene, plan, cast, joints, cameras, timeline, *, motion=None):
         if motion and joints[start]:
             fitted = motion.fit_free(scene, shot, objects, joints[start], cameras[start], planted)
             if len(group) == 1:
+                from support_balance import fit_balance
                 from support_cartwheel import fit_cartwheel
                 from support_stance import fit_stance
                 fitted.update(fit_stance(motion, scene, shot, objects, joints[start], cameras[start], planted))
                 fitted.update(fit_cartwheel(motion, scene, shot, objects, joints[start], cameras[start], planted))
+                fitted.update(fit_balance(motion, scene, shot, objects, joints[start], cameras[start], planted))
         for row in group:
             actor = row['name']
             support = row['support']
@@ -383,13 +385,16 @@ def solve(scene, plan, cast, joints, cameras, timeline, *, motion=None):
         if motion:
             # Complete the foot transfer after the shin collision pass has
             # tapered out and the final upper-body poses have been sampled.
+            from support_balance import fit_balance
             from support_cartwheel import fit_cartwheel
             from support_stance import fit_stance
             extended.update(fit_stance(motion, scene, shot, objects, joints[start], cameras[start], planted))
             extended.update(fit_cartwheel(motion, scene, shot, objects, joints[start], cameras[start], planted, fixed))
+            extended.update(fit_balance(motion, scene, shot, objects, joints[start], cameras[start], planted, fixed))
             from support_step import bridge_steps
             bridge_steps(scene, group, actors, shot, planted)
-            from support_rise_path import bridge_rise
+            from support_rise_path import bridge_rise, bridge_wrists
+            bridge_wrists(motion, scene, shot, objects, joints[start], fixed)
             for name, frames in bridge_rise(motion, scene, shot, objects, joints[start], planted).items():
                 motion.changes[name]['rise'] = frames
         for row in group:

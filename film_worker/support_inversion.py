@@ -133,7 +133,7 @@ def _turn(a, b):
     return cross * (angle / np.maximum(length, 1e-10))[:, None]
 
 
-def _plant(pose, j, tip, vertices, xy, swivel, floor, scale, contact):
+def _plant(pose, j, tip, vertices, xy, swivel, floor, scale, contact, *, recover_bend=False):
     """Intersect the two rigid bone spheres and settle the actual distal cap."""
     shoulder, elbow, hand = _chain(pose, j, tip)
     upper, lower = elbow - shoulder, hand - elbow
@@ -159,10 +159,11 @@ def _plant(pose, j, tip, vertices, xy, swivel, floor, scale, contact):
             target[:, :2] = fixed[:, :2] - offset[:, :2]
         target[:, 2] += .0005 * scale - gap
     end = fore[:, :3, 3] + fore[:, :3, :3] @ tip
-    valid = ((np.linalg.norm(angles, axis=2).max(1) < math.radians(60))
-             & (np.cross(arm, line) @ np.cross(upper, lower) > 0)
-             & (np.linalg.norm(end - target, axis=1) < .0005 * scale)
+    valid = ((np.linalg.norm(end - target, axis=1) < .0005 * scale)
              & (end[:, 2] < fore[:, 2, 3] - .17 * scale) & (gap > .0001 * scale))
+    if not recover_bend:
+        valid &= ((np.linalg.norm(angles, axis=2).max(1) < math.radians(60))
+                  & (np.cross(arm, line) @ np.cross(upper, lower) > 0))
     if contact is not None:
         valid &= np.linalg.norm(end + offset - fixed, axis=1) < .0001 * scale
     return angles, trial, valid

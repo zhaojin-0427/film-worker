@@ -49,6 +49,24 @@ class FirstPassObservationsTest(unittest.TestCase):
         self.assertIn([58, '腕高于肩', 1, 'R'], context['observations'])
         self.assertIn(visual_plan.SOURCE_ACTIONS, prompt)
 
+    def test_hand_to_head_support_keeps_projection_and_holds_in_one_short_request(self):
+        self.worker.count = 8
+        self.worker.timeline['source_sha256'] = 'clip'
+        scene = self.worker.root / 'scene'
+        scene.mkdir()
+        media.write_json(scene / 'draft-context.json', dict(cadence=dict(source_sha256='clip', runs=[[2, 4], [6, 8]])))
+        with (patch.object(visual_plan, 'sheets', return_value=[]), patch.object(visual_plan, 'checked_call') as calls):
+            visual_plan.first_pass(self.worker, dict(shots=[dict(start=1, end=8)]), 'codex', '')
+        calls.assert_called_once()
+        prompt = calls.call_args.args[2]
+        self.assertIn(visual_plan.SOURCE_ACTIONS, prompt)
+        self.assertRegex(prompt, r'anchor=0(?![.\d])')
+        for cue in ('Rz·Ry·Rx', '脚底根→腰→颈→头顶', 'rot·torso·head', '掌在头哪侧', '自身L/R',
+                    '画面投影', '头顶触地与松手', '原片重复画格'):
+            self.assertIn(cue, visual_plan.SOURCE_ACTIONS)
+        context = json.loads(prompt.split(visual_plan.SOURCE_MEASUREMENTS)[1])
+        self.assertEqual(context['holds'], [[2, 4], [6, 8]])
+
     def test_source_segments_measure_the_same_neighbours_the_model_sees(self):
         shots = [dict(start=a, end=b, description='抬腕', camera=[dict(f=a)], tracks={'A': [dict(f=a)]})
                  for a, b in [(1, 120), (121, 200)]]
