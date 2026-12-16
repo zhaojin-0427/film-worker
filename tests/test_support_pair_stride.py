@@ -12,6 +12,50 @@ else:
 
 @unittest.skipUnless(find_spec('numpy'), 'requires NumPy')
 class StrideEvidenceTests(unittest.TestCase):
+    def test_two_support_changes_require_a_wide_stance_and_travel(self):
+        import numpy as np
+        from film_worker.support_pair_stride import _exchange, _steer
+
+        frames = range(51, 87)
+        camera = np.array([[300., 0., 0., 480.], [0., 0., -300., 540.], [0., 0., 0., 1.]])
+        motion = SimpleNamespace(geometry={'a': (None, 1.)}, size=(960, 540),
+                                 extension_context=(dict.fromkeys(frames, camera),))
+        poses = {f: np.tile(np.eye(4), (10, 1, 1)) for f in frames}
+        seen = {n: {f: np.array([[x, 350.], [x, 490.]]) for f in frames} for n, x in ((0, 580.), (2, 380.))}
+        args = motion, 'a', dict(start=58, end=69), poses, seen, 30
+        self.assertIsNone(_exchange(*args, 85))
+        poses[86][8, 0, 3] = .24
+        self.assertEqual(_exchange(*args, 85), (54, 63, 73, 78))
+        self.assertIsNone(_exchange(*args, 79))
+        seen[2][62][1, 0] = 470.
+        self.assertIsNone(_exchange(*args, 85))
+        foot = np.array([.05, .1])
+        for t in (0., 1.):
+            np.testing.assert_allclose(_steer(foot, 0., 1., camera, np.zeros(3), 580., t, 540), foot)
+        for sign in (-1., 1.):
+            p = _steer(foot * sign, 0., 1., camera, np.zeros(3), 480. + 100. * sign, .5, 540)
+            self.assertGreater(p[0] * sign, .05)
+            self.assertAlmostEqual(p[1] * sign, .1)
+
+    def test_late_improvement_cannot_hide_an_early_stance_collapse(self):
+        import numpy as np
+        from film_worker.support_pair_stride import _improves
+
+        frames = range(41, 54)
+        camera = np.array([[300., 0., 0., 480.], [0., 0., -300., 540.], [0., 0., 0., 1.]])
+        motion = SimpleNamespace(refs={'a': {0: np.zeros(3), 2: np.zeros(3)}}, size=(960, 540),
+                                 extension_context=(dict.fromkeys(frames, camera),))
+        seen = {n: {f: np.array([[x, 540.], [x, 540.]]) for f in frames} for n, x in ((0, 570.), (2, 390.))}
+        poses = {f: np.tile(np.eye(4), (10, 1, 1)) for f in frames}
+        keys = {f: p.copy() for f, p in poses.items()}
+        for p in keys.values():
+            p[1, 0, 3], p[3, 0, 3] = .3, -.3
+        args = motion, 'a', seen, 46, poses, keys
+        self.assertTrue(_improves(*args, contact_start=42))
+        keys[44][1, 0, 3] = 0.
+        self.assertTrue(_improves(*args))
+        self.assertFalse(_improves(*args, contact_start=42))
+
     def test_transfer_requires_consistent_tracks_free_legs_and_both_supports(self):
         from film_worker.support_pair_stride import _observations
 
@@ -74,6 +118,44 @@ class StrideEvidenceTests(unittest.TestCase):
 @unittest.skipUnless(os.getenv('FILM_WORKER_TEST_MEDIA') == '1', 'requires local Blender')
 class StrideBlenderTests(unittest.TestCase):
     run_blender = fixture.ContactSupportTests.run_blender
+
+    def test_adjusting_height_protects_reserved_arms_and_restores_sparse_keys(self):
+        self.run_blender('''
+from types import SimpleNamespace
+from compile_shots import pose
+from contact_solver import _geometry
+from support_handoff import _curves
+from support_pair_stride import _lower, rollback
+
+for f in (1, 10):
+    key(root, f, (0,0,.1))
+    pose(limbs, dict(pose={'upper_arm.L': (0,-65,0)}), f, True)
+for ob in [root, *limbs.values()]:
+    for curve in _curves(ob):
+        for point in curve.keyframe_points:
+            point.interpolation = 'LINEAR'
+reserved = {f: {('actor', 4)} for f in (5, 6, 7)}
+motion = SimpleNamespace(extension_context=({}, {}, set(), reserved, {}), geometry={'actor': _geometry(limbs)})
+saved = {}
+args = motion, scene, dict(start=1, end=10), dict(actor='actor', side='L', start=5, end=7), root, limbs, 3, saved
+def snapshot():
+    return [[tuple(p.co) for p in c.keyframe_points] for ob in [root, *limbs.values()] for c in _curves(ob)]
+before = snapshot()
+reserved[8] = {('actor', 4)}
+assert not _lower(*args) and not saved
+del reserved[8]
+reserved[6].add(('actor', 6))
+assert not _lower(*args) and not saved
+reserved[6].remove(('actor', 6))
+root.lock_location[2] = True
+assert not _lower(*args) and not saved
+root.lock_location[2] = False
+assert _lower(*args) and snapshot() != before
+scene.frame_set(7)
+assert .06 < root.location.z < .09
+rollback(saved)
+assert snapshot() == before
+''')
 
     def test_fractional_rollback_and_transfer_preserve_roots_partner_and_upper_body(self):
         self.run_blender('''
