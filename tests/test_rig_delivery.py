@@ -75,6 +75,8 @@ for start, end in [(1, 3), (4, 6)]:
 """)
         result = self.export()
         self.assertEqual((result["armatures"], result["bones_per_actor"], result["bones_checked"]), (2, 11, 22))
+        self.assertNotIn('subframes_checked', result)
+        self.assertNotIn('subframe_rotations_checked', result)
         self.run_blender(self.output, "--python-expr", f"""import bpy, json, sys
 from pathlib import Path
 from mathutils import Quaternion, Vector
@@ -149,6 +151,109 @@ for frame in (1, 6):
     scene.frame_set(frame)
     assert arm.show_name == torso.show_axis == (frame == 6)
     assert abs(cube.rotation_quaternion.to_euler().y - math.radians(10 * frame)) < 1e-5
+""")
+
+    def test_fractional_rotations_follow_their_own_bones_and_sparse_parent_motion(self):
+        shots = {"Dancer": {"thigh.L": [2.0625, 2.25, 2.5], "shin.L": [2.0625, 2.25, 2.5]},
+                 "Dancer.001": {"upper_arm.R": [4.5], "forearm.R": [4.5, 5.375], "head": [5.5]}}
+        self.create(f"""from compile_shots import actor, key_rotation, rotation, span
+from rig_delivery import channel_bags
+lib = Path({str(HERE / 'assets/基础模型.blend')!r})
+other, still = actor('Other', dict(palette_role='second'), scene.collection, lib)
+still['head'].keyframe_insert(data_path='show_axis', frame=2.5)
+key_rotation(still['torso'], rotation((0, 0, 25)), 8.5)
+key_rotation(still['head'], rotation((0, 0, 25)), 4.5)
+key_rotation(still['head'], rotation((0, 0, 0)), 1)
+for bag in channel_bags(still['head'].animation_data):
+    for curve in bag.fcurves:
+        if curve.data_path == 'rotation_quaternion':
+            curve.mute = True
+world = []
+for first, schedule in zip((1,4), {shots!r}.values()):
+    root, parts = actor('Dancer', dict(palette_role='lead'), scene.collection, lib)
+    for obj in parts.values():
+        span(obj, first, first + 2, 6)
+    for t in (first, first + 2):
+        key_rotation(root, rotation((0, 0, (t - first) * 65)), t)
+        key_rotation(parts['torso'], rotation(((t - first) * 45, 0, 0)), t)
+        for tag in schedule:
+            key_rotation(parts[tag], rotation((0, 0, 0)), t)
+    for tag, times in schedule.items():
+        for i, t in enumerate(times):
+            # An authored key on a flat interval must survive as an editable key.
+            angle = 0 if tag == 'head' else (i + 1) * 17
+            key_rotation(parts[tag], rotation((angle, 0, -angle / 3)), t)
+    # Match the compiler's explicit linearization.
+    for obj in (root, *parts.values()):
+        for bag in channel_bags(obj.animation_data):
+            for curve in bag.fcurves:
+                if curve.data_path == 'rotation_quaternion':
+                    for key in curve.keyframe_points:
+                        key.interpolation = 'LINEAR'
+    if 'forearm.R' in schedule:
+        scene.objects['Cube'].parent = parts['forearm.R']
+    for tag, times in schedule.items():
+        for t in times:
+            scene.frame_set(int(t), subframe=t % 1)
+            for obj in [parts[tag]] + ([scene.objects['Cube']] if tag == 'forearm.R' else []):
+                world.append((obj.name, t, [list(row) for row in obj.matrix_world]))
+(folder / 'fractional.json').write_text(json.dumps(world))
+""")
+        result = self.export()
+        times = [t for shot in shots.values() for keys in shot.values() for t in keys]
+        self.assertEqual(result['subframes_checked'], len(set(times)))
+        self.assertEqual(result['subframe_rotations_checked'], len(times))
+        self.run_blender(self.output, "--python-expr", f"""import bpy, json, sys, numpy as np
+from pathlib import Path
+sys.path.insert(0, {str(HERE)!r})
+from rig_delivery import channel_bags
+scene = bpy.context.scene
+for name, t, expected in json.loads(Path({str(self.root / 'fractional.json')!r}).read_text()):
+    scene.frame_set(int(t), subframe=t % 1)
+    assert np.max(np.abs(np.asarray(scene.objects[name].matrix_world) - expected)) < 1e-5, (name, t)
+for rig in (o for o in scene.objects if o.type == 'ARMATURE'):
+    schedule = {shots!r}.get(rig['l3_actor'], {{}})
+    expected = {{rig.pose.bones[tag].path_from_id('rotation_quaternion'): times for tag, times in schedule.items()}}
+    seen = set()
+    for bag in channel_bags(rig.animation_data):
+        for curve in bag.fcurves:
+            keys = [k for k in curve.keyframe_points if not k.co.x.is_integer()]
+            assert [k.co.x for k in keys] == expected.get(curve.data_path, []), (rig.name, curve.data_path)
+            assert all(k.interpolation == 'LINEAR' for k in keys)
+            if keys:
+                seen.add((curve.data_path, curve.array_index))
+    assert seen == {{(path, axis) for path in expected for axis in range(4)}}
+""")
+
+    def test_verification_rejects_an_error_only_between_frames(self):
+        self.run_blender("--factory-startup", "--python-expr", f"""import bpy, io, sys
+from pathlib import Path
+sys.path.insert(0, {str(HERE)!r})
+from compile_shots import actor, key_rotation, rotation
+from rig_delivery import RotationSamples, bind_actor, channel_bags, find_actors, sample, verify
+scene = bpy.context.scene
+root, parts = actor('Dancer', dict(palette_role='lead'), scene.collection, Path({str(HERE / 'assets/基础模型.blend')!r}))
+for f, angle in [(1, 0), (1.5, 40), (2, 0)]:
+    key_rotation(parts['shin.L'], rotation((angle, 0, 0)), f)
+frames, actors, reference = range(1, 3), find_actors(scene), io.BytesIO()
+rotations = RotationSamples(actors, frames)
+tracks, names = sample(scene, actors, frames, reference, rotations)
+assert reference.tell() == (len(names) * len(frames) + 1) * 16 * 4
+details = bind_actor(actors['Dancer'], tracks, frames, rotations)
+rig = scene.objects[details['armature']]
+for bag in channel_bags(rig.animation_data):
+    for curve in bag.fcurves:
+        for key in curve.keyframe_points:
+            if key.co.x == 1.5:
+                key.co.y = float(curve.array_index == 0)
+        curve.update()
+assert verify(scene, [details], frames, names, reference) < 1e-5
+try:
+    verify(scene, [details], frames, names, reference, rotations.schedule)
+except RuntimeError as error:
+    assert '1.5' in str(error) and 'shin.L' in str(error), error
+else:
+    raise AssertionError('Fractional rotation was silently lost')
 """)
 
     def test_detached_bone_fails_verification_even_for_static_pose(self):

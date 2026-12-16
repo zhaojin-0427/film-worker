@@ -306,6 +306,9 @@ def solve(scene, plan, cast, joints, cameras, timeline, *, motion=None):
         fitted = set()
         if motion and joints[start]:
             fitted = motion.fit_free(scene, shot, objects, joints[start], cameras[start], planted)
+            if len(group) == 1:
+                from support_stance import fit_stance
+                fitted.update(fit_stance(motion, scene, shot, objects, joints[start], cameras[start], planted))
         for row in group:
             actor = row['name']
             support = row['support']
@@ -354,6 +357,13 @@ def solve(scene, plan, cast, joints, cameras, timeline, *, motion=None):
                 for name, frames in touched.items():
                     motion.changes[name]['touch'] = frames
                 extended = motion.finish_reach(scene, shot, objects, joints[start])
+        if motion:
+            # Complete the foot transfer after the shin collision pass has
+            # tapered out and the final upper-body poses have been sampled.
+            from support_stance import fit_stance
+            extended.update(fit_stance(motion, scene, shot, objects, joints[start], cameras[start], planted))
+            from support_step import bridge_steps
+            bridge_steps(scene, group, actors, shot, planted)
         for row in group:
             actor = row['name']
             if actor not in changes and actor not in touched and actor not in extended:

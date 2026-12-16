@@ -401,10 +401,10 @@ def _guided_options(pose, j, cap, target, part, receiver, k, shapes, other, scal
     if selected:
         state = np.column_stack((points[selected].reshape(-1, 6) / scale, tips[selected] / scale,
                                  .5 * error[selected].reshape(-1, 4)))
-        return angles[selected, j:j + 2], cost[selected], state
+        return angles[selected, j:j + 2], cost[selected], state, (poses[selected, j:j + 2], receiver[[k, 8]])
 
 
-def _sequence(samples):
+def _sequence(samples, transitions=None):
     """Shortest path through the shoulder contact. Never bridge a missing frame."""
     path = []
     for f, (options, cost, points) in sorted(samples.items()):
@@ -412,6 +412,8 @@ def _sequence(samples):
         if path and path[-1][0] == f - 1:
             _, _, previous, cumulative, _ = path[-1]
             step = np.sum(((points[:, None] - previous) / .09)**2, axis=2)
+            if transitions and f in transitions:
+                step += transitions[f]
             total = step + cumulative
             links = total.argmin(axis=1)
             cost = cost + total.min(axis=1)
@@ -725,8 +727,24 @@ def fit_declared(scene, shot, objects, joints, motion=None):
             if choice:
                 delta, world[a] = choice
                 changes[a].setdefault(f, np.zeros((8, 3)))[j:j + 2] = delta
-    for (a, j, _, _, _), samples in paths.items():
-        for f, delta in _sequence(samples):
+    from support_sweep import release_cost, sweep_cost
+    if motion:
+        motion.shoulder_arcs = []
+    for (a, j, b, k, _), choices in paths.items():
+        arm, scale = geometry[a]
+        other = geometry[b][0]
+        shapes = arm[j + 1], other[k], other[8]
+        transitions = {f: sweep_cost(choices[f - 1][3], option[3], shapes, scale)
+                       for f, option in choices.items() if f - 1 in choices}
+        samples = {f: option[:3] for f, option in choices.items()}
+        motion.shoulder_arcs.extend((f - 1, a, j, b, k) for f in transitions)
+        last = max(samples)
+        if (last, a, j, 1) in motion.touch_edges and any(
+                r['actor'] == a and r['end'] == last and _ARM[r['side']] == j
+                and r['part'] == 'shoulder' for r in shot['reaches']):
+            options, cost, state = samples[last]
+            samples[last] = options, cost + release_cost(choices[last][3], shapes, scale), state
+        for f, delta in _sequence(samples, transitions):
             if delta.any():
                 changes[a].setdefault(f, np.zeros((8, 3)))[j:j + 2] = delta
     if guides:

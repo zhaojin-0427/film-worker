@@ -16,8 +16,10 @@ from actor_guard import ACTOR_GEOMETRY, assert_unchanged, capture
 from artifact_staging import staging_directory
 from engineering_checks import EngineeringValidationError, require_cycles
 import contact_checks
+from motion_binding import load_observations
 from preview_cache import SIGNATURES, write_signatures
 from shot_draft import inputs_hash
+from support_hold import camera_holds, hold_pose_keys
 from production_palette import (ACTOR_ROLES, KEY_ENERGY, PALETTE, PALETTE_VERSION, PROP_ROLES, ROLE_PROPERTY,
                                 VERSION_PROPERTY, admit_skylight, apply_palette, color, material, prepare_palette)
 
@@ -299,11 +301,12 @@ def film_bars(shot, cam, collection, scene):
             ob.keyframe_insert(data_path="scale", frame=f)
 
 
-def build_shot(shot, definitions, scene, library):
+def build_shot(shot, definitions, scene, library, rows=(), size=None):
     start, end = shot["start"], shot["end"]
     collection = bpy.data.collections.new(f"F{start}–{end}")
     scene.collection.children.link(collection)
     cam = camera_for(shot, collection, scene)
+    holds = camera_holds(shot['camera'], rows, size) if rows else {}
     roots, joints = {}, {}
     for name in shot["tracks"]:
         spec = definitions[name]
@@ -324,7 +327,10 @@ def build_shot(shot, definitions, scene, library):
                 raise ValueError(f"循环挂接 {name}")
             ob.parent = target
         height = positive(spec.get("height", spec.get("size", [1, 1, 1.72 if name in joints else 1])[2]))
-        for f, entry in object_keys(track, start, end):
+        entries = object_keys(track, start, end)
+        if holds and name in joints:
+            entries = hold_pose_keys(entries, holds)
+        for f, entry in entries:
             if "uv" in entry:
                 if parent or "at" in entry:
                     raise ValueError("画面坐标只能用于无父级物体，并与 at 择一")
@@ -379,6 +385,8 @@ def compile_plan(stage, preview):
     sun = new_object("Key", sun_data, scene.collection)
     sun.rotation_euler = (RAD(34), RAD(-22), RAD(-32))
     bpy.context.preferences.edit.keyframe_new_interpolation_type = "LINEAR"
+    detail = stage / "scene_details.py"
+    rows = load_observations(stage, context, timeline) if fixed_palette and not detail.is_file() else []
     meta, cast, joints, cameras = [], {}, {}, {}
     next_frame = 1
     for shot in plan["shots"]:
@@ -386,7 +394,8 @@ def compile_plan(stage, preview):
         if (type(start) is not int or type(end) is not int or start != next_frame or not start <= end <= count
                 or not isinstance(desc, str) or not desc.strip()):
             raise ValueError(f"镜头表必须从第 {next_frame} 帧连续覆盖，且有画面描述")
-        cameras[start], cast[start], joints[start] = build_shot(shot, definitions, scene, stage / context["model"])
+        cameras[start], cast[start], joints[start] = build_shot(
+            shot, definitions, scene, stage / context["model"], rows, timeline.get('display_size'))
         meta.append(dict(start_frame=start, end_frame=end, description=desc))
         next_frame = end + 1
     if next_frame != count + 1:
@@ -405,7 +414,6 @@ def compile_plan(stage, preview):
                                 key.interpolation = 'LINEAR'
     shot_collections = {start: cam.users_collection[0] for start, cam in cameras.items()}
     original_actors = capture(scene) if fixed_palette else None
-    detail = stage / "scene_details.py"
     if detail.is_file():
         runpy.run_path(str(detail), init_globals=dict(bpy=bpy, scene=scene, cast=cast, joints=joints,
                                                       cameras=cameras, shot_collections=shot_collections,
@@ -434,14 +442,11 @@ def compile_plan(stage, preview):
     contacts = None
     if fixed_palette:
         motion = None
-        if context.get('motion_fit') and not detail.is_file():
-            from motion_binding import load_observations
+        if rows:
             from motion_fit import SourceMotion
 
-            rows = load_observations(stage, context, timeline)
-            if rows:
-                source = load_actor(stage / context['model'])[0]
-                motion = SourceMotion(rows, timeline['display_size'], source, definitions)
+            source = load_actor(stage / context['model'])[0]
+            motion = SourceMotion(rows, timeline['display_size'], source, definitions)
         contacts = contact_checks.solve(scene, plan, cast, joints, cameras, timeline, motion=motion)
         scene.frame_set(1)
         assert_unchanged(scene, original_actors)

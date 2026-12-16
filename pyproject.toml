@@ -1,6 +1,6 @@
 [project]
 name = "film-worker"
-version = "0.2.9"
+version = "0.2.10"
 description = "Remote film production worker for macOS and Windows"
 requires-python = ">=3.12,<3.13"
 dependencies = [

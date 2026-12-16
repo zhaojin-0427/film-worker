@@ -559,6 +559,7 @@ class SourceMotion:
         from support_inversion import fit_inversion, reserve_plants
         from support_plant import fit_plant
         from support_reach import fit_reaches, reserve, touch_guides
+        from support_recovery import fit_recovery
         from support_roll import fit_roll
 
         start, end = shot['start'], shot['end']
@@ -673,11 +674,15 @@ class SourceMotion:
                                         locked, occupied, support))
             self.extension_context = matrices, pairs, locked, occupied, support
         plants = fit_plant(self, scene, shot, objects, joints, poses, matrices, pairs, projected, planted, occupied)
+        plants.update(fit_recovery(self, scene, shot, objects, joints, poses, matrices, pairs,
+                                   projected, planted, occupied))
         return rolling | inverted | turned | reached | plants | {objects[a].name for a, keys in changes.items() if keys}
 
     def finish_reach(self, scene, shot, objects, joints):
         from contact_solver import _pose
         from support_extension import fit_extension
+        from support_lean import fit_lean
+        from support_sweep import bridge_touches
 
         # The projected outline should follow the final cast. Aiming for it
         # earlier could use the space needed to separate a different pair.
@@ -688,4 +693,7 @@ class SourceMotion:
             if f >= first:
                 scene.frame_set(f)
                 poses[f] = {a: _pose(parts) for a, parts in joints.items()}
-        return fit_extension(self, scene, shot, objects, joints, poses, matrices, pairs, locked, occupied, support)
+        changed = fit_extension(self, scene, shot, objects, joints, poses, matrices, pairs, locked, occupied, support)
+        changed.update(fit_lean(self, scene, shot, objects, joints, poses, matrices, pairs, locked, occupied, support))
+        bridge_touches(self, scene, joints)
+        return changed

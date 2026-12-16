@@ -296,6 +296,7 @@ def fit_plant(motion, scene, shot, objects, joints, poses, matrices, pairs, proj
     from support_handoff import _editable
 
     fps = scene.render.fps / scene.render.fps_base
+    motion.plant_support = {}
     changed = set()
     for a, parts in joints.items():
         links, root = motion.links[a], objects[a]
@@ -322,6 +323,7 @@ def fit_plant(motion, scene, shot, objects, joints, poses, matrices, pairs, proj
                 poses[f][a] = pose
                 occupied.setdefault(f, set()).update(((a, 4), (a, 6)))
             planted[root.name].update(range(landing, max(goals)))
+            motion.plant_support[a] = j - 4, min(goals), landing, pairs[landing][a]
             motion.changes[root.name]['plant_' + TAGS[j][-1]] = sorted(keys)
             changed.add(root.name)
             break

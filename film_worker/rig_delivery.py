@@ -1,9 +1,11 @@
 """Export an approved L3 scene with editable rigid-body FK armatures inside Blender."""
 import json
+import math
 import re
 import shutil
 import sys
 import tempfile
+from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -126,7 +128,63 @@ def evaluate_hidden(scene):
             curve.mute = False
 
 
-def sample(scene, actors, frames, reference):
+def fractional_rotations(obj, frames):
+    """Read the active slot's authored rotation times, ignoring unrelated channels."""
+    prop = {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}.get(
+        obj.rotation_mode, "rotation_euler")
+    times = set()
+    for bag in channel_bags(obj.animation_data):
+        for curve in bag.fcurves:
+            if curve.data_path != prop or curve.mute or not curve.keyframe_points:
+                continue
+            coords = np.empty((len(curve.keyframe_points), 2), dtype=np.float32)
+            curve.keyframe_points.foreach_get("co", coords.ravel())
+            x = coords[:, 0]
+            times.update(x[(x > frames.start) & (x < frames.stop - 1) & (x != np.floor(x))].tolist())
+    return times
+
+
+class RotationSamples:
+    """Sparse additions to the integer bake. Only names survive the Blender reload."""
+
+    def __init__(self, actors, frames):
+        times = defaultdict(list)
+        self.anchors = defaultdict(set)
+        self.local = defaultdict(dict)
+        self.weights = defaultdict(dict)
+        for actor in actors.values():
+            for tag, obj in actor.items():
+                for time in fractional_rotations(obj, frames):
+                    times[time].append(obj.name)
+                    # Normalizing an interpolated quaternion at each whole frame
+                    # changes the motion between keys. Preserve its length on
+                    # the enclosing samples up to the root, without adding keys
+                    # to ancestor bones at the child's fractional times.
+                    joint = tag
+                    while joint:
+                        part = actor[joint]
+                        if part.rotation_mode == "QUATERNION":
+                            self.anchors[math.floor(time)].add(part)
+                            self.anchors[math.ceil(time)].add(part)
+                        joint = PARENT[joint]
+        self.schedule = dict(sorted(times.items()))
+
+    def record(self, scene, reference):
+        for time, names in self.schedule.items():
+            scene.frame_set(math.floor(time), subframe=time % 1)
+            for name in names:
+                obj = scene.objects[name]
+                self.local[obj][time] = local_matrix(obj).copy()
+                if obj.rotation_mode == "QUATERNION":
+                    self.weights[obj][time] = obj.rotation_quaternion.magnitude
+                reference.write(np.ascontiguousarray(obj.matrix_world, dtype=np.float32))
+
+
+def local_matrix(obj):
+    return obj.matrix_local if obj.constraints else obj.matrix_parent_inverse @ obj.matrix_basis
+
+
+def sample(scene, actors, frames, reference, rotations=None):
     objects = list(scene.objects)
     matrices = np.empty((len(objects), 4, 4), dtype=np.float32)
     tracks = {obj: np.empty((len(frames), 4, 4), dtype=np.float32)
@@ -137,7 +195,12 @@ def sample(scene, actors, frames, reference):
             scene.objects.foreach_get("matrix_world", matrices.ravel())
             reference.write(matrices)
             for obj, track in tracks.items():
-                track[index] = obj.matrix_local if obj.constraints else obj.matrix_parent_inverse @ obj.matrix_basis
+                track[index] = local_matrix(obj)
+            if rotations:
+                for obj in rotations.anchors.get(frame, ()):
+                    rotations.weights[obj][frame] = obj.rotation_quaternion.magnitude
+        if rotations:
+            rotations.record(scene, reference)
     return tracks, [obj.name for obj in objects]
 
 
@@ -177,26 +240,39 @@ def make_rig(actor, tracks):
     return rig, offsets
 
 
-def key_track(rig, path, group, start, values):
+def key_track(rig, path, group, start, values, times=None):
     # Keep the endpoints of flat runs so inactive shots do not fill the editor with redundant keys.
     change = np.any(np.abs(np.diff(values, axis=0)) > 1e-7, axis=1)
-    indices = np.flatnonzero(np.r_[True, change] | np.r_[change, True])
+    keep = np.r_[True, change] | np.r_[change, True]
+    if times is not None:
+        keep |= times != np.floor(times)
+    indices = np.flatnonzero(keep)
+    positions = indices + start if times is None else times[indices]
     for axis in range(values.shape[1]):
         curve = rig.animation_data.action.fcurve_ensure_for_datablock(rig, path, index=axis, group_name=group)
         curve.keyframe_points.add(len(indices))
-        coords = np.column_stack((indices + start, values[indices, axis])).astype(np.float32)
+        coords = np.column_stack((positions, values[indices, axis])).astype(np.float32)
         curve.keyframe_points.foreach_set("co", coords.ravel())
         for point in curve.keyframe_points:
             point.interpolation = "LINEAR"
         curve.update()
 
 
-def bind_part(rig, obj, tag, offset, track, start):
+def bind_part(rig, obj, tag, offset, track, start, rotations=None):
     bone = rig.data.bones[tag]
     orientation = bone.matrix_local.to_3x3().to_4x4()
     # A pose matrix uses the bone's local axes. Blender bone parenting attaches
     # at its tail, while the original mesh origin is at the joint (bone head).
     from_parent = orientation.inverted() @ Matrix.Translation(-offset)
+    times = None
+    extra = rotations.local.get(obj) if rotations else None
+    if extra:
+        times = np.sort(np.r_[np.arange(start, start + len(track)), list(extra)])
+        whole = times == np.floor(times)
+        merged = np.empty((len(times), 4, 4), dtype=track.dtype)
+        merged[whole] = track
+        merged[~whole] = [extra[t] for t in times[~whole]]
+        track = merged
     poses = np.empty((len(track), 10), dtype=np.float32)
     previous = None
     for index, local in enumerate(track):
@@ -205,12 +281,19 @@ def bind_part(rig, obj, tag, offset, track, start):
             rotation.make_compatible(previous)
         previous = rotation
         poses[index] = (*position, *rotation, *scale)
+    if rotations:
+        for time, weight in rotations.weights.get(obj, {}).items():
+            index = time - start if times is None else np.searchsorted(times, time)
+            if weight > 1e-7:
+                poses[index, 3:7] *= weight
     pose = rig.pose.bones[tag]
     pose.rotation_mode = "QUATERNION"
     for prop, values, default in (("location", poses[:, :3], 0), ("rotation_quaternion", poses[:, 3:7], None),
                                   ("scale", poses[:, 7:], 1)):
+        if times is not None and prop != "rotation_quaternion":
+            values = values[whole]
         if default is None or (prop == "location" and tag == "root") or np.max(np.abs(values - default)) > 1e-6:
-            key_track(rig, pose.path_from_id(prop), tag, start, values)
+            key_track(rig, pose.path_from_id(prop), tag, start, values, times if prop == "rotation_quaternion" else None)
 
     remove_baked_transforms(obj)
     obj.constraints.clear()
@@ -222,11 +305,11 @@ def bind_part(rig, obj, tag, offset, track, start):
     obj.matrix_basis = Matrix.Identity(4)
 
 
-def bind_actor(actor, tracks, frames):
+def bind_actor(actor, tracks, frames, rotations=None):
     rig, offsets = make_rig(actor, tracks)
     for tag in PARENT:
         obj = actor[tag]
-        bind_part(rig, obj, tag, offsets[tag], tracks[obj], frames.start)
+        bind_part(rig, obj, tag, offsets[tag], tracks[obj], frames.start, rotations)
     for bag in channel_bags(actor["torso"].animation_data):
         for curve in bag.fcurves:
             if curve.data_path == "hide_viewport" and not curve.mute:
@@ -237,7 +320,7 @@ def bind_actor(actor, tracks, frames):
             "parts": {tag: obj.name for tag, obj in actor.items()}}
 
 
-def verify(scene, actors, frames, names, reference):
+def verify(scene, actors, frames, names, reference, subframes=None):
     lookup = {obj.name: index for index, obj in enumerate(scene.objects)}
     indices = [lookup[name] for name in names]
     expected = np.empty((len(names), 4, 4), dtype=np.float32)
@@ -256,6 +339,17 @@ def verify(scene, actors, frames, names, reference):
                 name = names[np.argmax(error) // 16]
                 raise RuntimeError(f"第 {frame} 帧 {name} 的世界矩阵误差为 {largest:.8g}")
             maximum = max(maximum, largest)
+
+        if subframes:
+            for time, parts in subframes.items():
+                scene.frame_set(math.floor(time), subframe=time % 1)
+                for name in parts:
+                    if reference.readinto(expected[0]) != expected[0].nbytes:
+                        raise RuntimeError("原始场景的子帧矩阵记录不完整")
+                    largest = float(np.abs(np.asarray(scene.objects[name].matrix_world) - expected[0]).max())
+                    if not largest <= TOLERANCE:
+                        raise RuntimeError(f"第 {time} 帧 {name} 的世界矩阵误差为 {largest:.8g}")
+                    maximum = max(maximum, largest)
 
         # Exercise the reloaded poses, without saving the temporary rotations.
         for actor in actors:
@@ -288,12 +382,18 @@ def export(output, report, *, local_palette=False):
     current = scene.frame_current
     actors = find_actors(scene)
     details, error = [], 0.0
+    subframes = {}
     with staging_directory(output.parent, prefix=".rig-") as folder:
         candidate = folder / "scene.blend"
         if actors:
             with tempfile.TemporaryFile(dir=folder) as reference:
-                tracks, names = sample(scene, actors, frames, reference)
-                details = [bind_actor(actor, tracks, frames) for actor in actors.values()]
+                rotations = RotationSamples(actors, frames)
+                subframes = rotations.schedule
+                if not subframes:
+                    rotations = None
+                tracks, names = sample(scene, actors, frames, reference, rotations)
+                details = [bind_actor(actor, tracks, frames, rotations) for actor in actors.values()]
+                del tracks, rotations
                 bpy.data.texts.new("骨骼编辑说明.txt").write(GUIDE)
                 scene.frame_set(current)
                 bpy.ops.object.select_all(action="DESELECT")
@@ -308,7 +408,7 @@ def export(output, report, *, local_palette=False):
                     raise RuntimeError("导出带骨骼的交付工程失败")
                 if "FINISHED" not in bpy.ops.wm.open_mainfile(filepath=str(candidate), load_ui=False, use_scripts=False):
                     raise RuntimeError("无法重新打开交付工程")
-                error = verify(bpy.context.scene, details, frames, names, reference)
+                error = verify(bpy.context.scene, details, frames, names, reference, subframes)
         else:
             shutil.copyfile(source, candidate)
         if local_palette:
@@ -319,6 +419,8 @@ def export(output, report, *, local_palette=False):
         result = dict(verified=True, armatures=len(details), frames=len(frames), bones_per_actor=len(PARENT),
                       objects_checked=len(names) if actors else 0, bones_checked=len(PARENT) * len(details),
                       max_matrix_error=error, tolerance=TOLERANCE, actors=details)
+        if subframes:
+            result.update(subframes_checked=len(subframes), subframe_rotations_checked=sum(map(len, subframes.values())))
         candidate.replace(output)
         report.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
 
