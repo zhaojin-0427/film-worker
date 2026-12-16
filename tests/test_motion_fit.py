@@ -1,4 +1,5 @@
 """Observation filtering and contact-safe motion on the production L3 model."""
+import copy
 import os
 import unittest
 from importlib.util import find_spec
@@ -31,6 +32,30 @@ def targets(rows, locked=(), occupied=None):
 
 @unittest.skipUnless(find_spec('numpy'), 'requires NumPy in Blender or the motion environment')
 class MotionFitTests(unittest.TestCase):
+    def test_inverted_ankles_follow_only_continuous_confirmed_legs(self):
+        rows = [observation(f) for f in range(1, 7)]
+        for f, row in enumerate(rows, 1):
+            person = row['people'][0]
+            person['joints'] = {side + '_' + joint: point(x, y, .57 if f > 2 and joint == 'ankle' else .8)
+                                for side, x in (('left', 350), ('right', 420))
+                                for joint, y in (('shoulder', 420), ('hip', 290), ('knee', 175), ('ankle', 90))}
+        key = 'actor', 2, 1, 7
+        self.assertEqual(set(targets(rows)[key]), {1, 2, 3, 4, 5})
+        for change in ('cut', 'missing_knee', 'cross', 'flow', 'foot_lock'):
+            with self.subTest(change=change):
+                case = copy.deepcopy(rows)
+                p = case[2]['people'][0]['joints']
+                if change == 'cut':
+                    case[2]['shot'] = 2
+                elif change == 'missing_knee':
+                    del p['left_knee']
+                elif change == 'cross':
+                    p['left_ankle']['x'], p['right_ankle']['x'] = 425, 350
+                elif change == 'flow':
+                    p['left_ankle']['source'] = 'flow'
+                occupied = {3: {('actor', 0)}} if change == 'foot_lock' else {}
+                self.assertEqual(set(targets(case, occupied=occupied)[key]), {1, 2})
+
     def test_isolated_tips_cannot_borrow_neighbors_across_a_cut_id_change_or_gap(self):
         rows = [observation(1), observation(2, shot=2), observation(3, shot=2, identity=8),
                 dict(frame=4, shot=2, people=[]), observation(5, shot=2, identity=8),

@@ -252,6 +252,12 @@ def solve(scene, plan, cast, joints, cameras, timeline, *, motion=None):
                     if isinstance(key, str) and key in objects:
                         fixed.add(objects[key].name)
         changes = repair_cast(scene, actors, start, end, before, camera=cameras[start], fixed=fixed, planted=planted)
+        if motion and not changes and any(h['severe'] for h in before):
+            from support_crossing import resolve_crossing
+            changes = resolve_crossing(scene, actors, start, end, before, camera=cameras[start],
+                                       fixed=fixed, planted=planted, motion=motion)
+            for name, change in changes.items():
+                motion.changes[name]['crossing'] = change['corrected_numbers']
         for row in group:
             actor = row['name']
             if actor not in changes:

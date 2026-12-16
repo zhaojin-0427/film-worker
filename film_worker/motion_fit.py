@@ -97,14 +97,51 @@ def _reversed(person, projected, size, j):
     return math.dist(a, p) + math.dist(b, q) > math.dist(a, q) + math.dist(b, p) + span
 
 
+def _inverted_pair(person, size):
+    """Only a corroborated pair of airborne legs can extend a strong ankle run."""
+    ankles = []
+    for side in ('left_', 'right_'):
+        ankle = _observed(person, side + 'ankle', size, .55)
+        knee = _observed(person, side + 'knee', size, .48)
+        hip = _observed(person, side + 'hip', size, .48)
+        shoulder = _observed(person, side + 'shoulder', size, .48)
+        if not (ankle and knee and hip and shoulder and ankle[1] < knee[1] < hip[1] < shoulder[1] - .06 * size[1]):
+            return
+        ankles.append(ankle)
+    if math.dist(*ankles) >= .06 * min(size):
+        return np.subtract(*ankles)
+
+
+def _extend_ankles(tracks, inverted, size):
+    """Follow two strong observations for at most three corroborated frames."""
+    for (actor, shot, identity), vectors in inverted.items():
+        legs = [tracks.get((actor, j, shot, identity), {}) for j in (0, 2)]
+        strong = {f for f in vectors if all(f in leg and leg[f][2] for leg in legs)}
+        for f in strong:
+            if f - 1 not in strong:
+                continue
+            for n in range(f + 1, f + 4):
+                if (n not in vectors or math.dist(vectors[n], vectors[n - 1]) > .06 * min(size)
+                        or vectors[n] @ vectors[f] <= 0 or any(n not in leg or
+                        math.dist(leg[n][1], leg[n - 1][1]) > .12 * min(size) for leg in legs)):
+                    break
+                for leg in legs:
+                    middle, tip, _ = leg[n]
+                    leg[n] = middle, tip, True
+
+
 def _targets(rows, pairs, size, locked, occupied, projected=None, held=(), radii=None):
     """Separate continuous observations at cuts, identity changes and lost tips."""
     tracks = defaultdict(dict)
+    inverted = defaultdict(dict)
     for row in rows:
         f = row['frame']
         people = {p['id']: p for p in row['people']}
         for actor, identity in pairs[f].items():
             person = people[identity]
+            vector = _inverted_pair(person, size)
+            if vector is not None:
+                inverted[actor, row.get('shot'), identity][f] = vector
             for j, names in CHAINS.items():
                 if (actor, j) in locked or (actor, j) in occupied.get(f, ()):
                     continue
@@ -140,6 +177,7 @@ def _targets(rows, pairs, size, locked, occupied, projected=None, held=(), radii
                 if not anchor or (not supported and confidence < .55):
                     continue
                 tracks[actor, j, row.get('shot'), identity][f] = mid, end, supported
+    _extend_ankles(tracks, inverted, size)
     for values in tracks.values():
         # Never turn an isolated wrist briefly visible through another person
         # into a one-frame pose. Also discard jumps that immediately reverse.
@@ -503,10 +541,19 @@ class SourceMotion:
         from contact_solver import _bake
         from contact_support import _sample
         from support_handoff import _clear, _editable, _schedule
+        from support_roll import fit_roll
 
         start, end = shot['start'], shot['end']
         poses, matrices, projected = self._sample(scene, self.shot_rows, joints, camera)
         pairs = pair_tracks(self.shot_rows, projected, *self.size)
+        rolling = fit_roll(self, scene, shot, objects, joints, poses, matrices, pairs, projected, planted)
+        if rolling:
+            for a in joints:
+                actor = objects[a].name
+                if actor in rolling:
+                    for f in self.changes[actor]['roll']:
+                        projected[f][a] = _projection(matrices[f], poses[f][a], self.refs[a], self.centers[a])
+            pairs = pair_tracks(self.shot_rows, projected, *self.size)
         legs_only = set()
         for (f, a), (identity, before) in self.inverted.items():
             if a in pairs[f] or identity in pairs[f].values():
@@ -530,6 +577,10 @@ class SourceMotion:
                     locked.add((a, j))
         occupied = {f: {item for hands in props.values() for item in hands}
                     for f, props in _schedule(shot).items()}
+        for a in joints:
+            if objects[a].name in rolling:
+                for f in self.changes[objects[a].name]['roll']:
+                    occupied.setdefault(f, set()).update(((a, 4), (a, 6)))
         for f, a in legs_only:
             occupied.setdefault(f, set()).update(((a, 4), (a, 6)))
         held, radii = defaultdict(dict), {}
@@ -584,4 +635,4 @@ class SourceMotion:
         for a, keys in changes.items():
             if keys:
                 _bake(scene, joints[a], keys, start, end)
-        return {objects[a].name for a, keys in changes.items() if keys}
+        return rolling | {objects[a].name for a, keys in changes.items() if keys}
