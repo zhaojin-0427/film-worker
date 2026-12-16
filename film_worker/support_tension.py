@@ -3,15 +3,15 @@ import numpy as np
 
 if __package__:
     from .contact_math import PAIRS, TAGS, clear_poses, moved
-    from .motion_fit import _chain, _pixels
-    from .motion_tension import evidence
+    from .motion_fit import CHAINS, _chain, _observed, _pixels
+    from .motion_tension import _person, evidence
     from .support_gesture import _trials
     from .support_pair_touch import _free, _lean, _verify, _write, rollback
     from .support_reach import _ARM, _cap, _gap
 else:
     from contact_math import PAIRS, TAGS, clear_poses, moved
-    from motion_fit import _chain, _pixels
-    from motion_tension import evidence
+    from motion_fit import CHAINS, _chain, _observed, _pixels
+    from motion_tension import _person, evidence
     from support_gesture import _trials
     from support_pair_touch import _free, _lean, _verify, _write, rollback
     from support_reach import _ARM, _cap, _gap
@@ -106,7 +106,7 @@ def _improves(before, after, scale):
             and new[2] < old[2] and np.max(after[:, 0]) <= .32 and np.max(after[:, 2]) <= .4 * scale)
 
 
-def _torsos(a, b, signal, m, j, k, low, height):
+def _torsos(a, b, signal, m, j, k, low, height, relief=0.):
     shoulder, elbow, wrist, seen = signal
     arm = wrist - elbow
     length, sign = np.linalg.norm(arm), np.sign(arm[0])
@@ -115,7 +115,7 @@ def _torsos(a, b, signal, m, j, k, low, height):
     projected = _pixels(m, a[j, :3, 3])
     phase = np.clip(sign * (shoulder[0] - projected[0]) / (.5 * length), 0., 1.)
     rise = np.clip((b[8, 2, 3] - low) / height, 0., 1.)
-    x = _lean(a, j, b[k, :3, 3], .20 + .115 * phase - .025 * rise)
+    x = _lean(a, j, b[k, :3, 3], max(0., .20 + .115 * phase - .025 * rise - relief))
     y = _lean(b, k, a[j, :3, 3], .29 * (1. - rise))
     y = _lean(y, 10 - k, a[j, :3, 3], .14 * rise)
     if seen is not None:
@@ -133,6 +133,48 @@ def _rise(poses):
     return low, poses[max(poses)][1][8, 2, 3] - low
 
 
+def _inclination(points, unit):
+    dx, dy = points[:2].mean(axis=0) - points[2:].mean(axis=0)
+    if -dy > .08 * unit and np.isfinite(dx) and np.isfinite(dy):
+        return np.arctan2(dx, -dy)
+
+
+def _relief(motion, poses, signals, switch, actor, j, k):
+    """Ease excess lean between the last shoulder touch and the incoming sleeve."""
+    matrices, pairs = motion.extension_context[:2]
+    rows = {r['frame']: r for r in motion.shot_rows}
+    frames = list(range(min(signals), switch + 1))
+    low, height = _rise(poses)
+    unit = min(motion.size)
+    parts = [4, 6, 0, 2]
+    # Leave both transitions alone. An immediate counter-rotation can sweep
+    # the hand through the shoulder even when the integer poses are clear.
+    amount = dict.fromkeys(frames, 0.)
+    for f in frames[1:-1]:
+        person = _person(rows[f], pairs[f][actor])
+        if not person:
+            continue
+        points = [_observed(person, CHAINS[n][0], motion.size) for n in parts]
+        if not all(points):
+            continue
+        a, b = poses[f]
+        m = matrices[f]
+        leaned, _ = _torsos(a, b, signals[f], m, j, k, low, height)
+        target = _inclination(np.array(points), unit)
+        before = _inclination(_pixels(m, a[parts, :3, 3]), unit)
+        after = _inclination(_pixels(m, leaned[parts, :3, 3]), unit)
+        if None not in (target, before, after):
+            excess = (after - target) * np.sign(after - before)
+            amount[f] = np.clip(excess, 0., min(abs(after - before), np.radians(7.)))
+    # A missing observation also acts as a zero anchor. Use source time for
+    # both ramps so the speed limit holds on variable frame rate material.
+    for order in (frames, frames[::-1]):
+        for prev, f in zip(order, order[1:]):
+            dt = abs(rows[f]['time_s'] - rows[prev]['time_s'])
+            amount[f] = min(amount[f], amount[prev] + np.radians(120.) * dt)
+    return {f: v for f, v in amount.items() if v > 0.}
+
+
 def _still(f, poses, matrices, signals, holds):
     # The wrist tracker can drift on identical images. Check the supporting
     # poses and shoulder pivots independently of the arms we are solving.
@@ -146,7 +188,7 @@ def _still(f, poses, matrices, signals, holds):
     return True
 
 
-def _path(matrices, signals, switch, poses, geometry, tips, j, k, holds):
+def _path(matrices, signals, switch, poses, geometry, tips, j, k, holds, relief):
     lead, back, sleeve = tips
     first = min(signals)
     prev, other = poses[first - 1]
@@ -166,7 +208,7 @@ def _path(matrices, signals, switch, poses, geometry, tips, j, k, holds):
             # The tracked joint ends at the wrist. The grasp lies beyond it,
             # first on top of a contour, then lifting the opposite sleeve.
             palm = wrist + .36 * arm + [0., .14 * length if f < switch else -.20 * length]
-            x, y = _torsos(a, b, signals[f], m, j, k, low, height)
+            x, y = _torsos(a, b, signals[f], m, j, k, low, height, relief.get(f, 0.))
             x = _follow(x, j, lead, prev, geometry[0], m, np.stack((elbow, palm)),
                         (.28 * length, .105 * length), (y, geometry[1][0]))
             if x is None:
@@ -237,15 +279,17 @@ def _solve(motion, scene, shot, objects, joints, row, switch, signals, planted):
     drops = offsets(motion, objects[b], b, guides, switch, planted)
     holds = {r['frame'] for r in motion.shot_rows if r.get('repeat_previous')}
     geometry = motion.geometry[a], motion.geometry[b]
+    relief = _relief(motion, poses, signals, switch, a, j, k)
     for changes in (drops, {}) if drops else ({},):
         trial = poses.copy()
         for f, amount in changes.items():
             p, q = poses[f]
             trial[f] = p, q.copy()
             trial[f][1][:, 2, 3] -= amount
-        path = _path(matrices, signals, switch, trial, geometry, tips, j, k, holds)
-        if path and _apply(motion, scene, shot, objects[b], joints, a, b, j, k, path, changes):
-            return True
+        for offsets_by_frame in (relief, {}) if relief else ({},):
+            path = _path(matrices, signals, switch, trial, geometry, tips, j, k, holds, offsets_by_frame)
+            if path and _apply(motion, scene, shot, objects[b], joints, a, b, j, k, path, changes):
+                return True
 
 
 def _apply(motion, scene, shot, root, joints, a, b, j, k, path, drops):

@@ -7,11 +7,60 @@ from unittest.mock import patch
 if find_spec('numpy'):
     import numpy as np
     from film_worker.motion_fit import _chain
-    from film_worker.support_tension import _behind, _distance, _follow, _improves, fit_tension
+    from film_worker.support_tension import _behind, _distance, _follow, _improves, _relief, fit_tension
 
 
 @unittest.skipUnless(find_spec('numpy'), 'requires NumPy')
 class PullTests(unittest.TestCase):
+    def relief(self, *, mirror=False, offset=0, missing=None, height=200, step=1/30):
+        frames = range(11, 20)
+        sign = -1 if mirror else 1
+        lens = np.array([[400., 0., 0., 500.], [0., 0., -400., 400.], [0., 0., 0., 1.]])
+        poses, signals, rows = {}, {}, []
+        j = 6 if mirror else 4
+        for f in frames:
+            a = np.tile(np.eye(4), (10, 1, 1))
+            a[[4, 6], 2, 3] = .5
+            a[[4, 6], 0, 3] = [.1, -.1]
+            b = a.copy()
+            b[:, 0, 3] += .8 * sign
+            b[:, 2, 3] += .02 * (f - frames.start)
+            poses[f] = a, b
+            joints = {}
+            for side, delta in (('left', 40), ('right', -40)):
+                for name, dx, dy in [('hip', 0, 0), ('shoulder', sign * offset, height)]:
+                    joints[side+'_'+name] = dict(x=500+delta+dx, y=400-dy, confidence=.8, source='pose')
+            actor = dict(id=17, detection_confidence=.9, joints=joints)
+            if f == 15 and missing:
+                if missing == 'ambiguous':
+                    actor['ambiguous'] = True
+                else:
+                    joints['left_hip'].update(missing)
+            rows.append(dict(frame=f, people=[actor], time_s=f*step))
+            signals[f] = (*(np.array([500+sign*x, 200]) for x in (40+offset, 115, 190)), None)
+        motion = SimpleNamespace(size=(1000, 600), shot_rows=rows,
+                                 extension_context=(dict.fromkeys(frames, lens), dict.fromkeys(frames, {'lead': 17})))
+        return _relief(motion, poses, signals, 18, 'lead', j, j)
+
+    def test_shoulder_to_hip_lean_respects_both_transitions_and_mirrors(self):
+        for mirror in (True, False):
+            amounts = self.relief(mirror=mirror)
+            self.assertEqual(sorted(amounts), list(range(12, 18)))
+            np.testing.assert_allclose(np.degrees(list(amounts.values())), [4, 7, 7, 7, 7, 4])
+            self.assertEqual(self.relief(mirror=mirror, offset=90), {})
+            self.assertEqual(self.relief(mirror=mirror, height=16), {})
+
+    def test_occlusion_and_low_confidence_hips_do_not_drive_the_torso(self):
+        for missing in ('ambiguous', {'confidence': .59}, {'source': 'flow'}, {'x': None}):
+            amounts = self.relief(missing=missing)
+            self.assertNotIn(15, amounts)
+            self.assertAlmostEqual(np.degrees(amounts[14]), 4.)
+            self.assertAlmostEqual(np.degrees(amounts[16]), 4.)
+
+    def test_lean_rate_tracks_elapsed_time(self):
+        amounts = self.relief(step=1/60)
+        np.testing.assert_allclose(np.degrees(list(amounts.values())), [2, 4, 6, 6, 4, 2])
+
     def test_closest_point_in_screen_and_world_coordinates(self):
         lines = np.array([[[0., 0., 1.], [1., 0., 1.], [1., 1., 1.]],
                           [[0., 0., 1.], [0., 0., 1.], [0., 0., 1.]]])
