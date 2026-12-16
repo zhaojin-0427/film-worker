@@ -378,6 +378,9 @@ class SourceMotion:
         self.centers = {a: np.mean(parts['head'].bound_box, axis=0) for a, parts in joints.items()}
         self.links = {a: _links(dict(parts, root=objects[a]), objects, shot.get('support'))
                       for a, parts in joints.items()}
+        if shot.get("handoffs"):
+            from support_rise import fit_exit
+            fit_exit(self, scene, shot, objects, joints, camera)
         if not any('uv' in entry for a in joints for entry in shot['tracks'][a]):
             return
         poses, matrices, projected = self._sample(scene, self.shot_rows, joints, camera)
