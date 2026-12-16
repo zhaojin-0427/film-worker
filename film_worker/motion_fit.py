@@ -46,6 +46,25 @@ def _camera(scene, camera, size):
     return np.stack(((m[3] + m[0]) * (.5 * w), (m[3] - m[1]) * (.5 * h), m[3]))
 
 
+def _same_view(m, n):
+    return (np.allclose(m[:2], n[:2], atol=.003, rtol=1e-6)
+            and np.allclose(m[2], n[2], atol=3e-6, rtol=1e-6))
+
+
+def _fit_groups(repeats, poses, matrices, a, j):
+    """Only the first picture may drive an unchanged chain, even if a tip disappears."""
+    groups = {}
+    for f, head in repeats.items():
+        if f in poses and head in poses:
+            base = poses[head][a][j:j + 2]
+            if (not _same_view(matrices[head], matrices[f])
+                    or not np.allclose(base, poses[f][a][j:j + 2], atol=4e-6, rtol=1e-6)):
+                continue
+        groups.setdefault(head, [head]).append(f)
+        groups[f] = ()
+    return groups
+
+
 def _pixels(matrix, world):
     image = np.asarray(world) @ matrix[:, :3].T + matrix[:, 3]
     return image[..., :2] / np.where(image[..., 2:] > 1e-6, image[..., 2:], np.nan)
@@ -553,8 +572,10 @@ class SourceMotion:
         return ranks
 
     def fit_free(self, scene, shot, objects, joints, camera, planted):
+        from compile_shots import object_keys
         from contact_solver import _bake
         from contact_support import _sample
+        from support_cartwheel import transitions
         from support_handoff import _clear, _editable, _schedule
         from support_inversion import fit_inversion, reserve_plants
         from support_plant import fit_plant
@@ -563,6 +584,7 @@ class SourceMotion:
         from support_fold import fit_fold
         from support_knee import fit_knee
         from support_roll import fit_roll
+        from support_hold import empty_holds
 
         start, end = shot['start'], shot['end']
         poses, matrices, projected = self._sample(scene, self.shot_rows, joints, camera)
@@ -634,7 +656,14 @@ class SourceMotion:
                 radii[row['actor'], f] = min(.05 * min(self.size), np.linalg.norm(bounds - center, axis=1).max())
         tracks = _targets(self.shot_rows, pairs, self.size, locked, occupied, projected, held, radii)
         changes, support = defaultdict(dict), {}
-        for (a, j, _, _), values in tracks.items():
+        holds = {}
+        if not shot.get('reaches') and not shot.get('handoffs') and any(r.get('repeat_previous') for r in self.shot_rows):
+            for a in joints:
+                if not self.links[a].held and any(k.get('pose') == {} for k in shot['tracks'][a]):
+                    repeats = empty_holds(self.shot_rows, list(object_keys(shot['tracks'][a], start, end)))
+                    for j in CHAINS:
+                        holds[a, j] = _fit_groups(repeats, poses, matrices, a, j)
+        for (a, j, _, track_id), values in tracks.items():
             if not values:
                 continue
             if a not in support:
@@ -642,10 +671,15 @@ class SourceMotion:
                 support[a] = _sample(scene, parts, links, start, end, False), links.solids
             track = support[a][0]
             actor = objects[a].name
+            groups = holds.get((a, j), {})
             for f, target in values.items():
                 i = f - start
-                if j < 4 and (track.bottom[TAGS[j + 1]][i] < .02 or
-                              f in planted[actor] or f - 1 in planted[actor]):
+                group = groups.get(f, (f,))
+                if not group or any(n not in poses or (a, j) in occupied.get(n, ())
+                                    or pairs[n].get(a) != track_id for n in group[1:]):
+                    continue
+                if j < 4 and any(track.bottom[TAGS[j + 1]][n - start] < .02 or
+                                 n in planted[actor] or n - 1 in planted[actor] for n in group):
                     continue
                 prior = changes[a].get(f - 1) if f - 1 in values else None
                 previous = prior[j:j + 2] if prior is not None and prior[j:j + 2].any() else None
@@ -661,12 +695,26 @@ class SourceMotion:
                     if identity is not None and n in tracks.get((a, j, other.get('shot'), identity), {}):
                         continue
                     fade = .6
+                base = poses[f][a]
                 delta = _refine(poses[f], matrices[f], a, j, self.refs[a][j], target, previous,
                                 lambda: _clear((a, j), poses[f], self.geometry, support, i), fade,
                                 beside_prop=j >= 4 and f in held.get(a, {}))
-                if delta is not None:
-                    changes[a].setdefault(f, np.zeros((8, 3)))[j:j + 2] = delta
-                    self.changes[actor][CHAINS[j][2]].append(f)
+                if delta is None:
+                    continue
+                if len(group) > 1:
+                    # Test the same rotation against each frame's own cast and floor before baking any of it.
+                    angles = np.zeros((8, 3))
+                    angles[j:j + 2] = delta
+                    trials = {n: moved(poses[n][a], angles)[0] for n in group[1:]}
+                    if not all(_clear((a, j), {**poses[n], a: trial}, self.geometry, support, n - start)
+                               for n, trial in trials.items()):
+                        poses[f][a] = base
+                        continue
+                    for n, trial in trials.items():
+                        poses[n][a] = trial
+                for n in group:
+                    changes[a].setdefault(n, np.zeros((8, 3)))[j:j + 2] = delta
+                self.changes[actor][CHAINS[j][2]].extend(group)
         for a, keys in changes.items():
             if keys:
                 _bake(scene, joints[a], keys, start, end)
@@ -680,6 +728,8 @@ class SourceMotion:
         plants.update(fit_recovery(self, scene, shot, objects, joints, poses, matrices, pairs,
                                    projected, planted, occupied))
         folded.update(fit_fold(self, scene, shot, objects, joints, poses, matrices, pairs, projected, planted, occupied))
+        self.cartwheels = transitions(self, shot, objects, poses, matrices, pairs, projected, planted,
+                                      scene.render.fps / scene.render.fps_base)
         fitted = rolling | inverted | turned | reached | plants | folded
         return fitted | {objects[a].name for a, keys in changes.items() if keys}
 

@@ -1,11 +1,11 @@
 {
-  "version": "0.2.15",
-  "sequence": 22,
+  "version": "0.2.16",
+  "sequence": 23,
   "platforms": [
     "windows-x86_64"
   ],
   "protocol": 1,
   "state_format": 1,
-  "lock_sha256": "af950679dc7a8a46c554f2d14de38fd210e92f0707359710ee6f5ab680c27d18",
+  "lock_sha256": "0516c47f7e321a15a0fadf551ce95e90e3efb15ddd83c5d48f5d73b2fa988951",
   "update_remote": "https://github.com/zhaojin-0427/film-worker.git"
 }

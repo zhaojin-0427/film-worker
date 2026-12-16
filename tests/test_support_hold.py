@@ -3,7 +3,8 @@ import copy
 import os
 import unittest
 
-from film_worker.support_hold import _camera_runs, actor_holds, camera_holds, hold_pose_keys, source_holds
+from film_worker.support_hold import (_camera_runs, actor_holds, camera_holds, hold_pose_keys,
+                                      rotation_tails, source_holds)
 
 if __package__:
     from . import test_contact_support as fixture
@@ -22,6 +23,19 @@ def samples():
         rows.append(dict(frame=f, shot=1, camera_shift=[dx, 0] if dx is not None else None,
                          people=[dict(id=7, joints=joints)]))
     return camera, rows, (1280, 720)
+
+
+def compact_tail():
+    camera, rows, size = samples()
+    camera[2:3] = [dict(camera[1], f=f) for f in (3, 4)]
+    for row in rows:
+        row['repeat_previous'] = row['frame'] == 3
+    # The decoded middle frame has a jittery detector. Compare the tail to the onset.
+    rows[2]['people'][0]['joints']['left_wrist']['x'] += 6
+    rows[3]['people'][0]['joints']['left_wrist']['x'] += 3.5
+    track = {f: dict(f=f, uv=[.4, .5], depth=5, pose={}) for f in range(2, 6)}
+    track[2].update(rot=[0, 0, 5], pose={'torso': [15, 0, 0]})
+    return track, camera, rows, size
 
 
 class HoldTests(unittest.TestCase):
@@ -47,6 +61,77 @@ class HoldTests(unittest.TestCase):
             self.assertFalse(actor_holds([(11, start), (13, dict(end, **edit))], {13: 12}))
         self.assertFalse(actor_holds([(11, start), (12, dict(f=12, pose={'head': [3, 2, 1]})),
                                       (13, end)], {13: 12}))
+
+    def test_empty_pose_without_rotation_requires_matching_position_and_decoded_repeats(self):
+        for position, posture in [(dict(at=[1, 2, 0]), dict(preset='sit')),
+                                  (dict(uv=[.4, .5], depth=5, anchor=.5), dict(pose={'torso': [15, 0, 0]}))]:
+            start = dict(position, f=2, rot=[0, 0, 20], **posture)
+            end = dict(position, f=5, pose={})
+            entries = [(2, start), (5, end)]
+            self.assertEqual(actor_holds(entries, {4: 3, 5: 3}), {3: 5})
+            self.assertFalse(actor_holds(entries, {4: 3}))
+            self.assertEqual(list(hold_pose_keys(entries, {2: 5})), entries)
+            self.assertFalse(actor_holds([(2, dict(position, f=2)), (5, end)], {5: 2}))
+            moved = dict(at=[1, 2, .01]) if 'at' in position else dict(uv=[.4, .51])
+            for change in (moved, dict(anchor=.6), dict(depth=4), dict(rot=start['rot']),
+                           dict(preset='sit'), dict(pose={'torso': [30, 0, 0]})):
+                with self.subTest(position=position, change=change):
+                    self.assertFalse(actor_holds([(2, start), (5, dict(end, **change))], {5: 2}))
+
+    def test_extend_only_the_second_empty_key_and_only_for_rotations(self):
+        track, camera, rows, size = compact_tail()
+        entries = list(track.items())
+        holds = actor_holds(entries, source_holds(rows, 1, 5))
+        self.assertEqual(rotation_tails(entries, holds, camera, rows, size), {2: 4})
+        self.assertEqual(holds, {2: 3})
+        self.assertEqual(source_holds(rows, 1, 5), {3: 2})
+        self.assertFalse(rotation_tails(entries, holds, camera, rows, (640, 360)))
+        for f in (3, 4):
+            for change in (dict(rot=track[2]['rot']), dict(preset='stand'), dict(pose={'head': [0, 1, 0]}),
+                           dict(uv=[.401, .5]), dict(depth=4), dict(anchor=.1)):
+                with self.subTest(frame=f, change=change):
+                    altered = [(n, dict(k, **change) if f == n else k) for n, k in entries]
+                    self.assertFalse(rotation_tails(altered, holds, camera, rows, size))
+
+    def test_one_frame_tail_needs_a_decoded_pair_three_matching_views_and_stable_cast(self):
+        for case in ('repeat', 'cut', 'no_shift', 'pan', 'missing_key', 'lens', 'aim', 'gap', 'absent',
+                     'ambiguous', 'other_moves', 'new_id', 'moving_wrist', 'crowd'):
+            with self.subTest(case=case):
+                track, camera, rows, size = compact_tail()
+                row = rows[3]
+                if case == 'repeat':
+                    rows[2]['repeat_previous'] = False
+                elif case == 'cut':
+                    row['shot'] = 2
+                elif case == 'no_shift':
+                    row['camera_shift'] = None
+                elif case == 'pan':
+                    row['camera_shift'] = [.025, 0]
+                elif case == 'missing_key':
+                    del camera[2]
+                elif case == 'lens':
+                    camera[2]['lens'] = 52
+                elif case == 'aim':
+                    camera[3]['aim'] = [1, 0, 0]
+                elif case == 'gap':
+                    del track[4]
+                elif case == 'absent':
+                    row['people'] = []
+                elif case == 'ambiguous':
+                    row['people'][0]['ambiguous'] = True
+                elif case == 'other_moves':
+                    for item in rows:
+                        other = copy.deepcopy(item['people'][0])
+                        other['id'] = 8
+                        other['joints']['right_wrist']['x'] += 5 * item['frame']
+                        item['people'].append(other)
+                elif case == 'new_id':
+                    row['people'][0]['id'] += 1
+                elif case == 'moving_wrist':
+                    row['people'][0]['joints']['left_wrist']['x'] += .2
+                elif case == 'crowd':
+                    row['excluded'] = 1
+                self.assertFalse(rotation_tails(list(track.items()), {2: 3}, camera, rows, size))
 
     def test_shared_camera_respects_explicit_keys_and_other_screen_placements(self):
         shot = dict(camera=[dict(f=1), dict(f=7)], tracks={'a': [dict(f=4, uv=[.4, .5])],
@@ -139,6 +224,40 @@ class HoldTests(unittest.TestCase):
 class BlenderHoldTests(unittest.TestCase):
     run_blender = fixture.ContactSupportTests.run_blender
 
+    def test_stationary_tail_holds_through_subframe_without_moving_other_objects(self):
+        track, camera, rows, size = compact_tail()
+        track[1] = dict(track[2], f=1, rot=[0, 0, -20])
+        track[5].update(rot=[0, 0, 65], pose={'torso': [55, 0, 0]})
+        tracks = {'a': [track[f] for f in range(1, 6)],
+                  'b': [dict(f=1, at=[1, 1, 1]), dict(f=4, rot=[0, 0, 60], pose={'head': [30, 0, 0]})]}
+        shot = dict(start=1, end=5, description='tail', tracks=tracks, camera=camera)
+        self.run_blender(f'''
+from compile_shots import build_shot
+from support_handoff import _curves
+import numpy as np
+shot, rows = {shot!r}, {rows!r}
+def sample():
+    cam, roots, joints = build_shot(shot, {{n: dict(kind='actor') for n in shot['tracks']}}, scene,
+                                    here / 'assets/基础模型.blend', rows, {size!r})
+    for ob in (cam, cam.data, *roots.values(), joints['a']['torso'], joints['b']['head']):
+        for curve in _curves(ob):
+            for k in curve.keyframe_points:
+                k.interpolation = 'LINEAR'
+    other, angles = [], []
+    for f, sub in ((1,0), (2,0), (3,0), (3,.8), (4,0), (5,0)):
+        scene.frame_set(f, subframe=sub)
+        other.append([*np.array([cam.matrix_world, joints['b']['head'].matrix_world]).ravel(),
+                      cam.data.lens, *roots['a'].location])
+        angles.append([roots['a'].rotation_quaternion[:], joints['a']['torso'].rotation_quaternion[:]])
+    return np.array(other), np.array(angles)
+other, held = sample()
+rows[3]['camera_shift'] = None
+baseline, moving = sample()
+assert np.all(np.linalg.norm(moving[3] - moving[1], axis=1) > .05)
+np.testing.assert_allclose(other, baseline, atol=1e-5)
+np.testing.assert_allclose(held, moving[[0,1,1,1,1,5]], atol=1e-5)
+''')
+
     def test_hold_interpolated_source_onset_without_changing_surrounding_motion(self):
         self.run_blender('''
 from compile_shots import build_shot
@@ -180,6 +299,38 @@ for f in range(1,8):
     # matrices of both the camera and its screen-calibrated actor root.
     assert np.max(abs(held[f][:32] - baseline[f][:32])) < 1e-5, f
     assert abs(held[f][-1] - baseline[f][-1]) < 1e-5, f
+''')
+
+    def test_compact_hold_preserves_root_rotation_during_an_explicit_pan(self):
+        self.run_blender('''
+from compile_shots import build_shot
+from support_handoff import _curves
+import numpy as np
+camera = [dict(f=1, eye=[0,-5,1], aim=[0,0,1]), dict(f=4, eye=[1,-5,1], lens=48)]
+track = [dict(f=1, uv=[.4,.6], depth=5, anchor=.5, rot=[0,0,10], pose={'torso': [10,0,0]}),
+         dict(f=4, uv=[.4,.6], pose={}), dict(f=6, uv=[.6,.6], rot=[0,0,80], pose={'torso': [50,0,0]})]
+shot = dict(start=1, end=6, description='pan', camera=camera, tracks={'a': track})
+def samples(repeated):
+    rows = [dict(frame=f, shot=1, people=[], repeat_previous=f in repeated) for f in range(1,7)]
+    cam, roots, parts = build_shot(shot, {'a': dict(kind='actor')}, scene, here / 'assets/基础模型.blend',
+                                    rows, (1280,720))
+    # Match compile_plan even if Blender ignored the interpolation preference.
+    for obj in (cam, cam.data, roots['a'], parts['a']['torso']):
+        for curve in _curves(obj):
+            for key in curve.keyframe_points:
+                key.interpolation = 'LINEAR'
+    positions, angles = [], []
+    for f in range(1,7):
+        scene.frame_set(f)
+        positions.append([*np.array(cam.matrix_world).ravel(), cam.data.lens, *roots['a'].location])
+        angles.append([roots['a'].rotation_quaternion[:], parts['a']['torso'].rotation_quaternion[:]])
+    return np.array(positions), np.array(angles)
+original, moving = samples([])
+positions, held = samples([3,4])
+assert np.linalg.norm(original[1,-3:] - original[3,-3:]) > .1
+assert np.all(np.linalg.norm(moving[1] - moving[3], axis=1) > .05)
+np.testing.assert_allclose(positions, original, atol=1e-5)
+np.testing.assert_allclose(held, moving[[0,1,1,1,4,5]], atol=1e-5)
 ''')
 
     def test_resolved_screen_calibration_and_inherited_forearm_survive_interpolation(self):

@@ -128,11 +128,8 @@ def evaluate_hidden(scene):
             curve.mute = False
 
 
-def fractional_rotations(obj, frames):
-    """Read the active slot's authored rotation times, ignoring unrelated channels."""
-    prop = {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}.get(
-        obj.rotation_mode, "rotation_euler")
-    times = set()
+def fractional_keys(obj, frames, prop):
+    """Read active, authored keys on one transform property in the scene range."""
     for bag in channel_bags(obj.animation_data):
         for curve in bag.fcurves:
             if curve.data_path != prop or curve.mute or not curve.keyframe_points:
@@ -140,21 +137,38 @@ def fractional_rotations(obj, frames):
             coords = np.empty((len(curve.keyframe_points), 2), dtype=np.float32)
             curve.keyframe_points.foreach_get("co", coords.ravel())
             x = coords[:, 0]
-            times.update(x[(x > frames.start) & (x < frames.stop - 1) & (x != np.floor(x))].tolist())
-    return times
+            for time in x[(x > frames.start) & (x < frames.stop - 1) & (x != np.floor(x))].tolist():
+                yield time, curve.array_index
+
+
+def fractional_rotations(obj, frames):
+    prop = {"QUATERNION": "rotation_quaternion", "AXIS_ANGLE": "rotation_axis_angle"}.get(
+        obj.rotation_mode, "rotation_euler")
+    return {time for time, _ in fractional_keys(obj, frames, prop)}
 
 
 class RotationSamples:
-    """Sparse additions to the integer bake. Only names survive the Blender reload."""
+    """Sparse rotation and root translation keys share a world-matrix check per object and time."""
 
     def __init__(self, actors, frames):
         times = defaultdict(list)
         self.anchors = defaultdict(set)
-        self.local = defaultdict(dict)
+        self.local = {}
+        self.locations = defaultdict(dict)
+        self.location_count = 0
         self.weights = defaultdict(dict)
         for actor in actors.values():
             for tag, obj in actor.items():
-                for time in fractional_rotations(obj, frames):
+                rotations = fractional_rotations(obj, frames)
+                if rotations:
+                    self.local[obj] = dict.fromkeys(rotations)
+                locations = set()
+                if tag == "root":
+                    for time, axis in fractional_keys(obj, frames, "location"):
+                        locations.add(time)
+                        self.locations[obj].setdefault(axis, {})[time] = None
+                    self.location_count += len(locations)
+                for time in rotations | locations:
                     times[time].append(obj.name)
                     # Normalizing an interpolated quaternion at each whole frame
                     # changes the motion between keys. Preserve its length on
@@ -174,9 +188,15 @@ class RotationSamples:
             scene.frame_set(math.floor(time), subframe=time % 1)
             for name in names:
                 obj = scene.objects[name]
-                self.local[obj][time] = local_matrix(obj).copy()
-                if obj.rotation_mode == "QUATERNION":
-                    self.weights[obj][time] = obj.rotation_quaternion.magnitude
+                local = local_matrix(obj)
+                if time in self.local.get(obj, {}):
+                    self.local[obj][time] = local.copy()
+                    if obj.rotation_mode == "QUATERNION":
+                        self.weights[obj][time] = obj.rotation_quaternion.magnitude
+                # The root bone starts at the origin with the rig's local axes.
+                for axis, keys in self.locations.get(obj, {}).items():
+                    if time in keys:
+                        keys[time] = local[axis][3]
                 reference.write(np.ascontiguousarray(obj.matrix_world, dtype=np.float32))
 
 
@@ -240,7 +260,7 @@ def make_rig(actor, tracks):
     return rig, offsets
 
 
-def key_track(rig, path, group, start, values, times=None):
+def key_track(rig, path, group, start, values, times=None, locations=None):
     # Keep the endpoints of flat runs so inactive shots do not fill the editor with redundant keys.
     change = np.any(np.abs(np.diff(values, axis=0)) > 1e-7, axis=1)
     keep = np.r_[True, change] | np.r_[change, True]
@@ -249,10 +269,19 @@ def key_track(rig, path, group, start, values, times=None):
     indices = np.flatnonzero(keep)
     positions = indices + start if times is None else times[indices]
     for axis in range(values.shape[1]):
+        coords = np.column_stack((positions, values[indices, axis]))
+        if locations and axis in locations:
+            # A brief excursion on a flat track needs both enclosing integer keys.
+            extra = locations[axis].copy()
+            for time, value in locations[axis].items():
+                for frame in (math.floor(time), math.ceil(time)):
+                    index = frame - start
+                    if not keep[index] and values[index, axis] != value:
+                        extra[frame] = values[index, axis]
+            coords = np.vstack((coords, list(extra.items())))
         curve = rig.animation_data.action.fcurve_ensure_for_datablock(rig, path, index=axis, group_name=group)
-        curve.keyframe_points.add(len(indices))
-        coords = np.column_stack((positions, values[indices, axis])).astype(np.float32)
-        curve.keyframe_points.foreach_set("co", coords.ravel())
+        curve.keyframe_points.add(len(coords))
+        curve.keyframe_points.foreach_set("co", coords.astype(np.float32).ravel())
         for point in curve.keyframe_points:
             point.interpolation = "LINEAR"
         curve.update()
@@ -293,7 +322,9 @@ def bind_part(rig, obj, tag, offset, track, start, rotations=None):
         if times is not None and prop != "rotation_quaternion":
             values = values[whole]
         if default is None or (prop == "location" and tag == "root") or np.max(np.abs(values - default)) > 1e-6:
-            key_track(rig, pose.path_from_id(prop), tag, start, values, times if prop == "rotation_quaternion" else None)
+            locations = rotations.locations.get(obj) if rotations and prop == "location" else None
+            key_track(rig, pose.path_from_id(prop), tag, start, values,
+                      times if prop == "rotation_quaternion" else None, locations)
 
     remove_baked_transforms(obj)
     obj.constraints.clear()
@@ -389,6 +420,8 @@ def export(output, report, *, local_palette=False):
             with tempfile.TemporaryFile(dir=folder) as reference:
                 rotations = RotationSamples(actors, frames)
                 subframes = rotations.schedule
+                rotation_count = sum(map(len, rotations.local.values()))
+                location_count = rotations.location_count
                 if not subframes:
                     rotations = None
                 tracks, names = sample(scene, actors, frames, reference, rotations)
@@ -420,7 +453,9 @@ def export(output, report, *, local_palette=False):
                       objects_checked=len(names) if actors else 0, bones_checked=len(PARENT) * len(details),
                       max_matrix_error=error, tolerance=TOLERANCE, actors=details)
         if subframes:
-            result.update(subframes_checked=len(subframes), subframe_rotations_checked=sum(map(len, subframes.values())))
+            result.update(subframes_checked=len(subframes), subframe_rotations_checked=rotation_count)
+            if location_count:
+                result.update(subframe_locations_checked=location_count)
         candidate.replace(output)
         report.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
 

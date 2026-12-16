@@ -77,6 +77,7 @@ for start, end in [(1, 3), (4, 6)]:
         self.assertEqual((result["armatures"], result["bones_per_actor"], result["bones_checked"]), (2, 11, 22))
         self.assertNotIn('subframes_checked', result)
         self.assertNotIn('subframe_rotations_checked', result)
+        self.assertNotIn('subframe_locations_checked', result)
         self.run_blender(self.output, "--python-expr", f"""import bpy, json, sys
 from pathlib import Path
 from mathutils import Quaternion, Vector
@@ -203,6 +204,7 @@ for first, schedule in zip((1,4), {shots!r}.values()):
         times = [t for shot in shots.values() for keys in shot.values() for t in keys]
         self.assertEqual(result['subframes_checked'], len(set(times)))
         self.assertEqual(result['subframe_rotations_checked'], len(times))
+        self.assertNotIn('subframe_locations_checked', result)
         self.run_blender(self.output, "--python-expr", f"""import bpy, json, sys, numpy as np
 from pathlib import Path
 sys.path.insert(0, {str(HERE)!r})
@@ -223,6 +225,113 @@ for rig in (o for o in scene.objects if o.type == 'ARMATURE'):
             if keys:
                 seen.add((curve.data_path, curve.array_index))
     assert seen == {{(path, axis) for path in expected for axis in range(4)}}
+""")
+
+    def test_fractional_root_location_shares_checks_but_not_keys_with_rotations(self):
+        self.create(f"""from compile_shots import actor, key_rotation, rotation
+from rig_delivery import channel_bags
+lib = Path({str(HERE / 'assets/基础模型.blend')!r})
+root, parts = actor('Dancer', dict(palette_role='lead'), scene.collection, lib)
+peer, _ = actor('Other', dict(palette_role='second'), scene.collection, lib)
+shin = parts['shin.L']
+for f in (1, 2, 3, 6):
+    for obj in (root, peer):
+        obj.keyframe_insert(data_path='location', frame=f)
+for f, z in ((2.25, .1), (2.5, -.2), (2.875, .15)):
+    root.location.z = z
+    root.keyframe_insert(data_path='location', index=2, frame=f)
+# The X key is authored even though this axis stays flat.
+root.keyframe_insert(data_path='location', index=0, frame=2.25)
+peer.location.y = .25
+peer.keyframe_insert(data_path='location', index=1, frame=2.5)
+root.keyframe_insert(data_path='location', index=1, frame=4.5)
+peer.keyframe_insert(data_path='location', index=0, frame=9.5)
+shin.keyframe_insert(data_path='location', frame=3.25)
+for f, angle in ((1, 0), (2.25, 30), (3.5, 115), (6, 120)):
+    key_rotation(root, rotation((0, 0, angle)), f)
+for f, angle in ((1, 0), (2.5, 50), (2.75, 25), (6, 0)):
+    key_rotation(shin, rotation((angle, 0, 0)), f)
+for obj in (root, peer, shin):
+    for bag in channel_bags(obj.animation_data):
+        for curve in bag.fcurves:
+            if obj == root and curve.data_path == 'location' and curve.array_index == 1:
+                curve.mute = True
+            for key in curve.keyframe_points:
+                key.interpolation = 'LINEAR'
+world = []
+for i in range(33):
+    scene.frame_set(2, subframe=i / 32)
+    for obj in (root, shin, peer):
+        world.append((obj.name, i, [list(row) for row in obj.matrix_world]))
+(folder / 'world.json').write_text(json.dumps(world))
+""")
+        result = self.export()
+        self.assertEqual(result['subframes_checked'], 5)
+        self.assertEqual(result['subframe_rotations_checked'], 4)
+        self.assertEqual(result['subframe_locations_checked'], 4)
+        self.run_blender(self.output, '--python-expr', f"""import bpy, json, sys, numpy as np
+from pathlib import Path
+sys.path.insert(0, {str(HERE)!r})
+from rig_delivery import channel_bags
+scene = bpy.context.scene
+for name, i, world in json.loads(Path({str(self.root / 'world.json')!r}).read_text()):
+    scene.frame_set(2, subframe=i / 32)
+    assert np.max(np.abs(np.asarray(scene.objects[name].matrix_world) - world)) < 1e-5, (name, i)
+for rig in (o for o in scene.objects if o.type == 'ARMATURE'):
+    bones = rig.pose.bones
+    location = bones['root'].path_from_id('location')
+    expected = {{(location, 1): [2.5]}}
+    if rig['l3_actor'] == 'Dancer':
+        expected = {{(location, 0): [2.25], (location, 2): [2.25, 2.5, 2.875]}}
+        for tag, times in [('root', [2.25, 3.5]), ('shin.L', [2.5, 2.75])]:
+            for axis in range(4):
+                expected[bones[tag].path_from_id('rotation_quaternion'), axis] = times
+    for bag in channel_bags(rig.animation_data):
+        for curve in bag.fcurves:
+            keys = [k for k in curve.keyframe_points if not k.co.x.is_integer()]
+            assert [k.co.x for k in keys] == expected.pop((curve.data_path, curve.array_index), [])
+            assert all(k.interpolation == 'LINEAR' for k in keys)
+    assert not expected, expected
+""")
+
+    def test_verification_rejects_an_error_only_on_a_fractional_location(self):
+        self.run_blender('--factory-startup', '--python-expr', f"""import bpy, io, sys
+from pathlib import Path
+sys.path.insert(0, {str(HERE)!r})
+from compile_shots import actor, key_rotation, rotation
+import rig_delivery as rd
+scene = bpy.context.scene
+root, parts = actor('Dancer', dict(palette_role='lead'), scene.collection, Path({str(HERE / 'assets/基础模型.blend')!r}))
+for f, angle in [(1, 0), (6, 140)]:
+    key_rotation(root, rotation((0, 0, angle)), f)
+for f, z in [(2, 0), (2.125, .12), (3, 0)]:
+    root.location.z = z
+    root.keyframe_insert(data_path='location', index=2, frame=f)
+for bag in rd.channel_bags(root.animation_data):
+    for curve in bag.fcurves:
+        for key in curve.keyframe_points:
+            key.interpolation = 'LINEAR'
+frames, actors, reference = range(1, 7), rd.find_actors(scene), io.BytesIO()
+samples = rd.RotationSamples(actors, frames)
+assert samples.schedule == {{2.125: ['Dancer']}}
+tracks, names = rd.sample(scene, actors, frames, reference, samples)
+details = rd.bind_actor(actors['Dancer'], tracks, frames, samples)
+assert rd.verify(scene, [details], frames, names, reference, samples.schedule) < 1e-5
+rig = scene.objects[details['armature']]
+for bag in rd.channel_bags(rig.animation_data):
+    for curve in bag.fcurves:
+        for key in curve.keyframe_points:
+            if key.co.x == 2.125:
+                assert curve.data_path == rig.pose.bones['root'].path_from_id('location') and curve.array_index == 2
+                key.co.y = 0
+        curve.update()
+assert rd.verify(scene, [details], frames, names, reference) < 1e-5
+try:
+    rd.verify(scene, [details], frames, names, reference, samples.schedule)
+except RuntimeError as error:
+    assert '2.125' in str(error) and 'Dancer' in str(error), error
+else:
+    raise AssertionError('Fractional root translation was silently lost')
 """)
 
     def test_verification_rejects_an_error_only_between_frames(self):

@@ -126,6 +126,11 @@ def source_holds(rows, start, end):
     return result
 
 
+def _empty_key(a, b):
+    return (b.get('pose') == {} and 'rot' not in b and 'preset' not in b and ('uv' in b or 'at' in b)
+            and all(a.get(k) == b.get(k) for k in ('at', 'uv', 'anchor', 'depth', 'screen_h')))
+
+
 def actor_holds(entries, repeats):
     """Intersect each draft hold with the verified repeats ending at its final key.
 
@@ -133,23 +138,60 @@ def actor_holds(entries, repeats):
     Keep the movement into the first repeated image, including its interpolation.
     """
     return {max(start, repeats[end]): end for (start, a), (end, b) in pairwise(entries)
-            if end in repeats and _same_root(a, b)}
+            if end in repeats and (_same_root(a, b) or ((a.get('pose') or 'preset' in a) and _empty_key(a, b)))}
 
 
-def _hold_channels(obj, holds, end):
+def empty_holds(rows, entries):
+    """Map repeated pictures in a shot-local slice to the original absolute frame."""
+    repeats = source_holds(rows, 1, len(rows)) or {}
+    empty = {f for f, entry in entries if entry.get('pose') == {} and 'rot' not in entry}
+    return {f: first for first, last in actor_holds(entries, repeats).items()
+            if last in empty for f in range(first + 1, last + 1)}
+
+
+def rotation_tails(entries, holds, camera, rows, size):
+    """Allow one extra empty key after a decoded pair, only on this actor's rotation curves."""
+    if not size:
+        return {}
+    unit = min(size) / 720
+    track = dict(entries)
+    views = {k['f']: tuple(k.get(field) for field in ('eye', 'aim', 'lens', 'roll')) for k in camera}
+    tails = {}
+    for first, middle in holds.items():
+        last = middle + 1
+        if (middle != first + 1 or last > len(rows) or last not in views
+                or views.get(first) != views[last] or views.get(middle) != views[last]
+                or not track.get(first, {}).get('pose') or not _empty_key(track[first], track.get(middle, {}))
+                or not _empty_key(track[first], track.get(last, {}))):
+            continue
+        a, b, c = rows[first - 1:last]
+        if ((a['frame'], b['frame'], c['frame']) == (first, middle, last)
+                and a.get('shot') and a['shot'] == b.get('shot') == c.get('shot')
+                and a.get('repeat_previous') is False and b.get('repeat_previous') is True
+                and c.get('repeat_previous') is False
+                and all((shift := _shift(row)) is not None and shift < .025 * unit for row in (b, c))
+                and _stationary(_landmarks(a), _landmarks(c), 1.2 * unit)):
+            tails[first] = last
+    return tails
+
+
+def _hold_channels(obj, holds, end, *, rotations=None):
     from support_handoff import _curves
 
-    if not holds:
+    if not holds and not rotations:
         return
     for curve in _curves(obj):
         if curve.data_path not in {'location', 'rotation_quaternion', 'lens', 'scale'}:
+            continue
+        runs = rotations if curve.data_path == 'rotation_quaternion' and rotations is not None else holds
+        if not runs:
             continue
         # Python-inserted keys can ignore the linear interpolation preference.
         # Sample all guards before changing this curve.
         for point in curve.keyframe_points:
             point.interpolation = 'LINEAR'
         keys = {}
-        for first, last in holds.items():
+        for first, last in runs.items():
             value = curve.evaluate(first)
             if value == curve.evaluate(last):
                 continue
@@ -179,7 +221,7 @@ def _camera_runs(shot, groups):
     return {a: b for a, b in runs.items() if fixed.isdisjoint(range(a + 1, b + 1))}
 
 
-def lock_repeats(camera, shot, roots, joints, groups):
+def lock_repeats(camera, shot, roots, joints, groups, tails=None):
     """Protect whole poses before motion fitting. Do not move an authored camera key."""
     if not groups:
         return
@@ -189,9 +231,10 @@ def lock_repeats(camera, shot, roots, joints, groups):
     for name, holds in groups.items():
         # Screen-space roots depend on the camera. Preserve both if a
         # conflicting explicit key prevents the camera from being held.
-        _hold_channels(roots[name], {a: b for a, b in holds.items() if b in held}, end)
+        rotations = holds | (tails or {}).get(name, {})
+        _hold_channels(roots[name], {a: b for a, b in holds.items() if b in held}, end, rotations=rotations)
         for obj in joints[name].values():
-            _hold_channels(obj, holds, end)
+            _hold_channels(obj, holds, end, rotations=rotations)
     if runs:
         for obj in (camera, camera.data, *camera.children):
             _hold_channels(obj, runs, end)

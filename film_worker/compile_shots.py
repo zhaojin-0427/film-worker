@@ -19,7 +19,7 @@ import contact_checks
 from motion_binding import load_observations
 from preview_cache import SIGNATURES, write_signatures
 from shot_draft import inputs_hash
-from support_hold import actor_holds, camera_holds, hold_pose_keys, lock_repeats, source_holds
+from support_hold import actor_holds, camera_holds, hold_pose_keys, lock_repeats, rotation_tails, source_holds
 from production_palette import (ACTOR_ROLES, KEY_ENERGY, PALETTE, PALETTE_VERSION, PROP_ROLES, ROLE_PROPERTY,
                                 VERSION_PROPERTY, admit_skylight, apply_palette, color, material, prepare_palette)
 
@@ -308,7 +308,7 @@ def build_shot(shot, definitions, scene, library, rows=(), size=None):
     cam = camera_for(shot, collection, scene)
     repeats = source_holds(rows, start, end)
     fallback = camera_holds(shot['camera'], rows, size) if rows and repeats is None else {}
-    groups = {}
+    groups, tails = {}, {}
     roots, joints = {}, {}
     for name in shot["tracks"]:
         spec = definitions[name]
@@ -334,6 +334,7 @@ def build_shot(shot, definitions, scene, library, rows=(), size=None):
             entries = list(entries)
             if holds := actor_holds(entries, repeats):
                 groups[name] = holds
+                tails[name] = rotation_tails(entries, holds, shot['camera'], rows, size)
         elif name in joints and fallback:
             entries = hold_pose_keys(entries, fallback)
         for f, entry in entries:
@@ -353,7 +354,7 @@ def build_shot(shot, definitions, scene, library, rows=(), size=None):
             elif "pose" in entry or "preset" in entry:
                 raise ValueError(f"{name} 需要 actor 类型才能调整关节")
     film_bars(shot, cam, collection, scene)
-    lock_repeats(cam, shot, roots, joints, groups)
+    lock_repeats(cam, shot, roots, joints, groups, tails)
     return cam, roots, joints
 
 

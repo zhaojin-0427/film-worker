@@ -12,7 +12,7 @@ else:
 if find_spec('numpy'):
     import numpy as np
 
-    from film_worker.motion_fit import _chain, _pixels, _refine, _targets
+    from film_worker.motion_fit import _chain, _fit_groups, _pixels, _refine, _targets
 
 
 def point(x, y, confidence=.9):
@@ -32,6 +32,19 @@ def targets(rows, locked=(), occupied=None):
 
 @unittest.skipUnless(find_spec('numpy'), 'requires NumPy in Blender or the motion environment')
 class MotionFitTests(unittest.TestCase):
+    def test_repeat_groups_allow_blender_roundoff_but_respect_camera_and_chain_changes(self):
+        frames = range(71, 76)
+        poses = {f: {'actor': np.tile(np.eye(4), (10, 1, 1))} for f in frames}
+        matrices = {f: np.eye(3, 4) for f in frames}
+        matrices[72][:, 3] = [.0015, -.0015, .000002]
+        poses[72]['actor'][4, 0, 3] += .000003
+        matrices[73][0, 3] += .01
+        matrices[74][2, 3] += .00001
+        poses[75]['actor'][5, 0, 3] += .001
+        repeats = dict.fromkeys(range(72, 76), 71)
+        self.assertEqual(_fit_groups(repeats, poses, matrices, 'actor', 4), {71: [71, 72], 72: ()})
+        self.assertEqual(_fit_groups(repeats, poses, matrices, 'actor', 6)[71], [71, 72, 75])
+
     def test_inverted_ankles_follow_only_continuous_confirmed_legs(self):
         rows = [observation(f) for f in range(1, 7)]
         for f, row in enumerate(rows, 1):
@@ -193,6 +206,57 @@ def compile_motion():
 @unittest.skipUnless(os.getenv('FILM_WORKER_TEST_MEDIA') == '1', 'requires local Blender')
 class SourceMotionTests(unittest.TestCase):
     run_blender = support_fixture.ContactSupportTests.run_blender
+
+    def test_empty_pose_hold_survives_missing_wrist_and_rejects_a_blocked_tail_as_a_group(self):
+        self.run_blender(L3 + '''
+shelf = box('shelf', (.6, .05, 1.4), (.08, .3, .1))
+shot['support']['actor']['solids'] = ['shelf']
+shot['tracks']['actor'] = [dict(f=f, at=[0, 0, 0], pose={} if f in (4, 6, 10) else {'torso': [0, 0, 0]})
+                           for f in (1, 2, 4, 5, 6, 8, 10)]
+initial = pixel('forearm.L', 4)
+for f in frames:
+    key(shelf, f, (.6, .05, 1.215 if f == 10 else 1.4))
+    person = observe(f)
+    rows[-1]['repeat_previous'] = f in (3, 4, 6, 9, 10)
+    reach(person)
+    del person['joints']['right_wrist']
+    if f in (4, 5):
+        del person['joints']['left_wrist']
+    if f == 3:
+        person['joints']['left_wrist']['y'] += 16
+fit = compile_motion()['motion_fit']
+assert fit['actors'] == {root.name: {'left_wrist': [1, 2, 3, 4, 7]}}, fit
+for f in frames:
+    scene.frame_set(f)
+    actual = pixel('forearm.L', 4)
+    if f == 2:
+        held = actual
+        assert math.dist(initial, held) > 15
+    if f in (3, 4):
+        assert math.dist(held, actual) < 1e-4, (f, held, actual)
+    if f in (5, 6, 8, 9, 10):
+        assert math.dist(initial, actual) < 1e-4, (f, initial, actual)
+''')
+
+    def test_planted_edge_protects_both_adjacent_ankle_holds(self):
+        self.run_blender(L3 + '''
+shot['tracks']['actor'] = [dict(f=f, at=[0, 0, .25], pose={} if f in (4, 6) else {'torso': [0, 0, 0]})
+                           for f in (1, 3, 4, 5, 6)]
+key(root, 1, (0, 0, .25))
+for f in frames:
+    person = observe(f)
+    rows[-1]['repeat_previous'] = f in (4, 6)
+    x, y = pixel('shin.L', 0)
+    person['joints']['left_ankle'] = dict(x=x+45, y=y, confidence=.95, source='pose')
+    person['foot_state'] = {'left_ankle': 'raised_candidate'}
+motion.frame_cast(*args)
+motion.fit_free(*args, {root.name: {4}})
+fit = motion.summary()
+assert fit['actors'] == {root.name: {'left_ankle': [1, 2, 7, 8, 9, 10]}}, fit
+for f in range(3, 7):
+    scene.frame_set(f)
+    assert math.dist(pixel('shin.L', 0), (x, y)) < 1e-4, f
+''')
 
     def test_floor_visibility_is_evaluated_after_an_empty_opening_shot(self):
         self.run_blender(L3 + '''
