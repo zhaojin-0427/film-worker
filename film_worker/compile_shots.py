@@ -19,7 +19,7 @@ import contact_checks
 from preview_cache import SIGNATURES, write_signatures
 from shot_draft import inputs_hash
 from production_palette import (ACTOR_ROLES, KEY_ENERGY, PALETTE, PALETTE_VERSION, PROP_ROLES, ROLE_PROPERTY,
-                                VERSION_PROPERTY, apply_palette, color, material, prepare_palette)
+                                VERSION_PROPERTY, admit_skylight, apply_palette, color, material, prepare_palette)
 
 RAD = math.radians
 UP = Vector((0, 0, 1))
@@ -424,6 +424,8 @@ def compile_plan(stage, preview):
         meshes = [ob for ob in owned if ob.type == "MESH"]
         if not any(not ob.get("film_matte") for ob in meshes):
             raise ValueError(f"镜头 F{start} 缺少场景几何，可把补建资产挂在本镜根物体或放入镜头集合")
+        if fixed_palette:
+            admit_skylight(meshes, joints[start])
         for ob in meshes:
             if fixed_palette and not ob.get("film_matte") and ROLE_PROPERTY not in ob:
                 raise ValueError(f"{ob.name} 未指定配色，请用 apply_palette 设置物体类别")

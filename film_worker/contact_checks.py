@@ -342,6 +342,10 @@ def solve(scene, plan, cast, joints, cameras, timeline, *, motion=None):
                                        fixed=fixed, planted=planted, motion=motion)
             for name, change in changes.items():
                 motion.changes[name]['crossing'] = change['corrected_numbers']
+            if not changes:
+                from support_shin import resolve_shins
+                changes = resolve_shins(scene, actors, start, end, before, camera=cameras[start],
+                                        fixed=fixed, planted=planted, motion=motion)
         touched, extended = {}, set()
         if reaches:
             from support_reach import fit_declared

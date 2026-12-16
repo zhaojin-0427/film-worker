@@ -137,9 +137,15 @@ def _trials(chain, matrix, elbow, wrist):
     lengths = np.linalg.norm(lines, axis=1, keepdims=True)
     axis = lines / np.maximum(lengths, 1e-8)
     lengths = np.clip(lengths, max(abs(a - b), .26 * (a + b)), .98 * (a + b))
+    return _swivels(upper, lower, axis, lengths, x.ravel())
+
+
+def _swivels(upper, lower, axis, lengths, preferred):
+    """Fixed-length elbow circles for one or more reachable wrist targets."""
+    a, b = np.linalg.norm(upper), np.linalg.norm(lower)
     along = (a * a - b * b + lengths**2) / (2 * lengths)
     radius = np.sqrt(np.maximum(0., a * a - along**2))
-    pole = x.ravel() - (axis @ x) * axis
+    pole = preferred - (axis @ preferred)[:, None] * axis
     # An elbow on the wrist ray does not define a preferred bend plane.
     flat = np.linalg.norm(pole, axis=1) < 1e-8
     pole[flat] = np.cross(axis[flat], np.eye(3)[np.argmin(abs(axis[flat]), axis=1)])

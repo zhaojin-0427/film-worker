@@ -11,7 +11,7 @@ else:
 
 if find_spec('numpy'):
     import numpy as np
-    from film_worker.support_reach import _choose, _fade, _identity, _landmark, reserve, touch_guides
+    from film_worker.support_reach import _choose, _fade, _identity, _landmark, _sequence, reserve, touch_guides
 
 
 @unittest.skipUnless(find_spec('numpy'), 'requires NumPy in Blender or the motion environment')
@@ -84,6 +84,49 @@ class ReachTests(unittest.TestCase):
         self.assertIsNone(_choose(*args, lambda trial: False))
         np.testing.assert_array_equal(before, pose)
 
+    def test_bend_path_uses_both_neighbours_and_stops_at_a_gap(self):
+        options = np.array([0, 1])
+        positions = np.array([[0.], [.25]])
+        sequence = {f: (options, np.array(pair), positions) for f, pair in enumerate(
+            ([0, 5], [1, 0], [0, 5], [0, 0], [2, 0]), 1)}
+        del sequence[4]
+        self.assertEqual(dict(_sequence(sequence)), {1: 0, 2: 0, 3: 0, 5: 1})
+
+    def test_shoulder_evidence_does_not_require_the_receivers_wrist(self):
+        def point(x, confidence=.9):
+            return dict(source='pose', x=x, y=220, confidence=confidence)
+
+        rows, poses, pairs, matrices = [], {}, {}, {}
+        for f in range(1, 11):
+            arm = dict(left_shoulder=point(350), left_elbow=point(400), left_wrist=point(450))
+            receiver = dict(right_shoulder=point(462, .58 if f in (5, 6) else .84), right_elbow=point(470))
+            if f > 6:
+                del arm['left_elbow'], arm['left_wrist']
+            rows.append(dict(frame=f, shot=1 if f < 9 else 2, people=[dict(id=1, joints=arm),
+                                                                      dict(id=2, joints=receiver)]))
+            pose = np.tile(np.eye(4), (10, 1, 1))
+            pose[9, 2, 3] = 1.
+            poses[f] = {'a': pose, 'b': pose}
+            pairs[f] = {'a': 1, 'b': 2}
+            matrices[f] = np.array([[200., 0, 0, 480], [0, -200., 0, 270], [0, 0, 0, 1.]])
+        motion = SimpleNamespace(shot_rows=rows, size=(960, 540), links={a: SimpleNamespace(held={}) for a in 'ab'})
+        contact = dict(actor='a', side='L', target='b', target_side='R')
+        shot = dict(start=1, end=10, reaches=[dict(contact, part='upper_arm', start=1, end=2),
+                                             dict(contact, part='shoulder', start=3, end=6)])
+        args = motion, shot, poses, matrices, pairs
+        guides = touch_guides(*args, set(), {})
+        self.assertEqual(set(guides), {(f, 'a', 4) for f in range(1, 6)})
+        self.assertTrue(all(guide[2] is None for guide in guides.values()))
+        rows[5]['people'][1]['joints']['right_shoulder'] = point(468)
+        rows[4]['people'][1]['joints']['right_shoulder'] = point(469)
+        touch_guides(*args, set(), {8: {('a', 4)}})
+        self.assertEqual(set(motion.touch_edges[6, 'a', 4, 1]), {7})
+        self.assertFalse(touch_guides(*args, {('a', 4)}, {}))
+        for row in rows:
+            row['people'][1]['joints']['right_shoulder'] = point(620)
+            row['people'][1]['joints']['right_elbow'] = point(640)
+        self.assertFalse(touch_guides(*args, set(), {}))
+
 
 TWO = L3 + '''
 from contact_cast import between
@@ -115,6 +158,43 @@ timeline = dict(pts=list(frames), source_sha256='a'*64)
 @unittest.skipUnless(os.getenv('FILM_WORKER_TEST_MEDIA') == '1', 'requires local Blender')
 class ReachMeshTests(unittest.TestCase):
     run_blender = support_fixture.ContactSupportTests.run_blender
+
+    def test_embedded_hand_moves_from_upper_arm_to_shoulder_without_shifting_partner(self):
+        self.run_blender(TWO + '''
+from support_reach import fit_declared
+from motion_fit import _camera, _pixels
+from contact_solver import _geometry
+from contact_support import _links
+row.update(part='upper_arm', start=2, end=4)
+shot['reaches'].append(dict(row, part='shoulder', start=5, end=8))
+for f in (1, 10):
+    key_rotation(limbs['upper_arm.L'], rotation((0, -28, 0)), f)
+    key_rotation(limbs['forearm.L'], rotation((-14, 0, 0)), f)
+second.location = (.8, -.04, 0.)
+scene.frame_set(1)
+before, receiver = _pose(limbs), _pose(other)
+matrix = _camera(scene, camera, size)
+target = _pixels(matrix, receiver[6, :3, 3])
+shoulder = _pixels(matrix, before[4, :3, 3])
+goal = np.stack([shoulder, .5 * (shoulder + target), target])
+motion.touch_guides = {(f, 'actor', 4): (matrix, goal, None) for f in range(2, 9)}
+motion.touch_pairs = dict.fromkeys(motion.touch_guides, (1, 2, 3))
+motion.touch_edges = {}
+motion.geometry = {a: _geometry(p) for a, p in joints.items()}
+motion.links = {a: _links(dict(p, root=objects[a]), objects, shot['support']) for a, p in joints.items()}
+measure(scene, shot['reaches'], joints, 'before_m')
+assert max(row['before_m']) < .015 and max(h['penetration_m'] for h in between(scene, actors, 2, 8)) > .06
+assert fit_declared(scene, shot, objects, joints, motion) == {'actor': list(range(2, 9))}
+measure(scene, shot['reaches'], joints, 'after_m')
+assert not between(scene, actors, 2, 8)
+assert max(max(r['after_m']) for r in shot['reaches']) < .015
+for f in frames:
+    scene.frame_set(f)
+    assert np.allclose(_pose(other), receiver, atol=1e-6)
+    indices = [0, 1, 2, 3, 6, 7, 8, 9] if 2 <= f <= 8 else list(range(10))
+    assert np.allclose(_pose(limbs)[indices], before[indices], atol=1e-6)
+    assert not audit_actor(scene, parts, f, f)['contacts']
+''')
 
     def test_missing_wrist_declared_touch_uses_mesh_and_survives_reopen(self):
         self.run_blender(TWO + '''

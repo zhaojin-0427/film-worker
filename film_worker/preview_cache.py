@@ -63,7 +63,8 @@ def frame_signatures(stage, scene, timeline, plan):
                         return None
                     materials[mat] = material_signature(mat)
                 slots.append(materials[mat])
-            objects.append((obj, checksum([obj.name, slots, obj.get('movie_palette_role')])))
+            objects.append((obj, checksum([obj.name, slots, obj.get('movie_palette_role'),
+                                           obj.visible_shadow, obj.visible_diffuse])))
         elif obj.type == 'LIGHT':
             light = obj.data
             if light.type != 'SUN' or light.animation_data or (light.node_tree and light.node_tree.animation_data):

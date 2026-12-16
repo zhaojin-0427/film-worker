@@ -557,6 +557,7 @@ class SourceMotion:
         from contact_support import _sample
         from support_handoff import _clear, _editable, _schedule
         from support_inversion import fit_inversion, reserve_plants
+        from support_plant import fit_plant
         from support_reach import fit_reaches, reserve, touch_guides
         from support_roll import fit_roll
 
@@ -671,7 +672,8 @@ class SourceMotion:
             reached.update(fit_gestures(self, scene, shot, objects, joints, poses, matrices, pairs,
                                         locked, occupied, support))
             self.extension_context = matrices, pairs, locked, occupied, support
-        return rolling | inverted | turned | reached | {objects[a].name for a, keys in changes.items() if keys}
+        plants = fit_plant(self, scene, shot, objects, joints, poses, matrices, pairs, projected, planted, occupied)
+        return rolling | inverted | turned | reached | plants | {objects[a].name for a, keys in changes.items() if keys}
 
     def finish_reach(self, scene, shot, objects, joints):
         from contact_solver import _pose

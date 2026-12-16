@@ -5,7 +5,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from film_worker import blender_author, settings
+from PIL import Image
+
+from film_worker import blender_author, preview_cache, settings
 from film_worker.actor_guard import ACTOR_GEOMETRY
 from film_worker.production_palette import PALETTE_VERSION
 
@@ -139,6 +141,56 @@ class PaletteRenderTests(unittest.TestCase):
     def test_recompiled_v1_plan_produces_a_current_palette_scene(self):
         self.compile_scene(version=1)
         self.run_blender(self.scene, "--python-expr", CHECK_SAVED)
+
+    def test_enclosed_shot_admits_sky_without_relighting_open_or_frozen_scenes(self):
+        stage = self.scene.parent
+        (stage / 'scene_details.py').unlink()
+        timeline = dict(pts=[0, 1, 2], width=320, height=180, fps='24')
+        settings.atomic_json(self.timeline, timeline)
+        objects = dict(person=dict(kind='actor', palette_role='lead'))
+        for name, size, at in [('floor', [12, 12, .2], [0, 0, -.1]), ('panel', [12, 12, .2], [0, 0, 3]),
+                               ('beam', [8, .2, .2], [0, 0, 2.5]), ('back', [12, .2, 3], [0, 5, 1.5]),
+                               ('side', [.2, 12, 3], [-5, 0, 1.5]), ('prop', [9, 9, .1], [12, 0, 4])]:
+            objects[name] = dict(kind='box', palette_role='prop' if name == 'prop' else 'background', size=size, at=at)
+        shots = []
+        for start, end, x in [(1, 2, 0), (3, 3, 12)]:
+            tracks = {name: [dict(f=start)] for name in objects}
+            tracks['person'][0]['at'] = [x, 0, 0]
+            shots.append(dict(start=start, end=end, description='Set', tracks=tracks,
+                              camera=[dict(f=start, eye=[x, -5, 1], aim=[x, 0, 1])]))
+        shots[0]['tracks']['person'].append(dict(f=2, at=[0, 0, 0]))
+
+        def compile_keys():
+            settings.atomic_json(stage / 'shot-plan.json', dict(objects=objects, shots=shots))
+            self.compile_scene()
+            keys = preview_cache.read_signatures(stage, preview_cache.file_hash(self.scene), timeline)
+            self.assertTrue(keys)
+            return keys
+
+        closed = compile_keys()
+        check = '''import bpy
+for obj in bpy.context.scene.objects:
+    if obj.type == 'MESH':
+        assert obj.visible_camera and obj.visible_glossy, obj.name
+        assert obj.visible_shadow == obj.visible_diffuse == (obj.name != 'panel'), obj.name
+'''
+        self.run_blender(self.scene, '--python-expr', check, '-P', HERE / 'prepare_render.py')
+        self.run_blender(self.scene, '--python-expr', check, '-P', HERE / 'render_frames.py', '--',
+                         stage / 'render', 'cpu', 320, 180, 2, '--draft', '--frames', 1)
+        with Image.open(stage / 'render/0001.png') as frame:
+            colors = frame.convert('RGB').getcolors(320 * 180)
+            self.assertGreater(sum(n for n, (r, g, b) in colors if r > 130 and r > 2 * max(g, b)), 100)
+            self.assertGreater(sum(n for n, (r, g, b) in colors if b > 130 and min(g, b) > 2 * r), 10)
+        # A reviewed v2 project may still have an opaque ceiling. Preparation must preserve that choice.
+        edit = "import bpy\np = bpy.context.scene.objects['panel']\np.visible_shadow = p.visible_diffuse = True"
+        self.run_blender(self.scene, '--python-expr', edit, '-P', HERE / 'prepare_render.py')
+        self.run_blender(self.scene, '--python-expr', "import bpy\np = bpy.context.scene.objects['panel']\n"
+                         "assert p.visible_shadow and p.visible_diffuse")
+        # Only F1 moves. F2 retains its pose, but the shot-wide lighting decision also changes its pixels.
+        shots[0]['tracks']['person'][0]['at'][0] = 12
+        opened = compile_keys()
+        self.assertNotEqual(opened[1], closed[1])
+        self.assertEqual(opened[2], closed[2])
 
     def test_frozen_unversioned_scene_retains_its_color_management(self):
         self.compile_scene()

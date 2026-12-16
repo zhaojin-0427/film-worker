@@ -103,6 +103,36 @@ def check_body(obj, role):
         raise EngineeringValidationError(f"{obj.name} 的 L3 主体应为 {PALETTE[role][1]}，不可叠加自发光或贴图")
 
 
+def admit_skylight(meshes, actors):
+    """Treat a broad background roof over the cast like a studio ceiling.
+
+    Decide once per compiled shot. Keep the roof in camera and reflections,
+    letting the existing sun and diffuse sky light reach the set below it.
+    """
+    from mathutils import Vector
+
+    cast = [(parts["torso"].matrix_world.translation,
+             max((part.matrix_world @ Vector(v)).z for part in parts.values() for v in part.bound_box))
+            for parts in actors.values() if not parts["torso"].hide_render]
+    if not cast:
+        return
+    # Probe a cone above the hips. A lintel, a distant roof or the empty
+    # centre of a frame can overlap a bounding box without covering the sky.
+    rays = [Vector((x, y, 1.5)) for x, y in ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1))]
+    for obj in meshes:
+        if obj.get(ROLE_PROPERTY) != "background" or obj.hide_render:
+            continue
+        bottom = min((obj.matrix_world @ Vector(v)).z for v in obj.bound_box)
+        local = obj.matrix_world.inverted_safe()
+        for center, top in cast:
+            if bottom <= top:
+                continue
+            origin = local @ center
+            if all(obj.ray_cast(origin, local.to_3x3() @ ray)[0] for ray in rays):
+                obj.visible_shadow = obj.visible_diffuse = False
+                break
+
+
 def prepare_palette(scene):
     """Use identical color management for the draft, review, and delivered scene."""
     scene.display_settings.display_device = "sRGB"

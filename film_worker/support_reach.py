@@ -5,12 +5,12 @@ from collections import defaultdict
 import numpy as np
 
 if __package__:
-    from .contact_math import TAGS, moved
+    from .contact_math import TAGS, clear_poses, moved
     from .motion_fit import CHAINS, _chain, _observed, _pixels, _reversed
     from .motion_limb_fit import fit_limb
     from .motion_observations import direct_poses
 else:
-    from contact_math import TAGS, moved
+    from contact_math import TAGS, clear_poses, moved
     from motion_fit import CHAINS, _chain, _observed, _pixels, _reversed
     from motion_limb_fit import fit_limb
     from motion_observations import direct_poses
@@ -142,13 +142,13 @@ def _options(points, matrix, elbow, wrist, prior, strength):
             yield strength * option
 
 
-def _grip_options(ob, part, points, scale, matrix, limit):
+def _grip_options(ob, part, points, scale, matrix, limit, embedded=False):
     from mathutils import Vector
     from support_ik import _choices
 
     shoulder, _, tip = points
     surface = _surface(ob, part, tip, matrix)
-    if surface is None or not .012 * scale < math.dist(tip, surface) < .24 * scale:
+    if surface is None or not embedded and not .012 * scale < math.dist(tip, surface) < .24 * scale:
         return
     reach = np.linalg.norm(np.diff(points, axis=0), axis=1).sum()
     for query in (tip, shoulder, .5 * (tip + matrix.translation[:])):
@@ -279,11 +279,14 @@ def fit_reaches(motion, scene, shot, objects, joints, poses, matrices, pairs, lo
 def _touch(pose, j, cap, target, part, transform, scale, prior, clear, guide=None):
     """A declared touch may survive a missing detection. Never move either root."""
     old = _gap(cap, pose[j + 1], target, part, transform)
-    if not .008 * scale < old < .24 * scale:
+    # An unsigned surface distance near zero can also mean that the end
+    # face cuts through the receiving arm. Only preserve a clear contact.
+    embedded = old <= .035 * scale and not clear(pose)
+    if not embedded and not .008 * scale < old < .24 * scale:
         return
     tip = cap[0]
     chain = _chain(pose, j, tip)
-    options = list(_grip_options(target, part, chain, scale, transform, 92 if guide else 45))
+    options = list(_grip_options(target, part, chain, scale, transform, 92 if guide else 45, embedded))
     if not options:
         return
     angles = np.zeros((len(options), 8, 3))
@@ -317,16 +320,122 @@ def _touch(pose, j, cap, target, part, transform, scale, prior, clear, guide=Non
         if clear(candidates[i]):
             gap = _gap(cap, fore[i], target, part, transform)
             value = cost[i] + (gap / (.012 * scale))**2
-            if gap < min(.035 * scale, old - .002 * scale) and value < score:
+            if gap < .035 * scale and (embedded or gap < old - .002 * scale) and value < score:
                 best, score = i, value
     if best is not None:
         return angles[best, j:j + 2], candidates[best]
 
 
+def _contact_angles(chain, target, part, transform, scale):
+    """Sample both bend branches around the shoulder, including the camera side."""
+    from support_gesture import _swivels
+
+    # The shoulder is fixed even when the receiving elbow and wrist disappear.
+    # Aim at the surface in several directions, allowing for the distal cap.
+    center = np.asarray(transform.translation)
+    # A Fibonacci sphere avoids favouring world axes after a turn.
+    z = np.linspace(-1., 1., 67)
+    radius = np.sqrt(1. - z**2)
+    azimuth = np.arange(len(z)) * math.pi * (3. - math.sqrt(5.))
+    directions = np.stack((radius * np.cos(azimuth), radius * np.sin(azimuth), z), axis=1)
+    surface = [_surface(target, part, center + .15 * scale * v, transform) for v in directions]
+    if any(p is None for p in surface):
+        return np.empty((0, 2, 3))
+    pads = scale * np.linspace(.012, .062, 6)
+    goals = np.array(surface) + pads[:, None, None] * directions
+    lines = goals.reshape(-1, 3) - chain[0]
+    upper, lower = np.diff(chain, axis=0)
+    a, b = np.linalg.norm(upper), np.linalg.norm(lower)
+    lengths = np.linalg.norm(lines, axis=1, keepdims=True)
+    # Bound the actual elbow flexion even when the draft bent the other way.
+    keep = (lengths[:, 0] > max(abs(a - b), .35 * (a + b))) & (lengths[:, 0] < a + b)
+    lengths = lengths[keep]
+    return _swivels(upper, lower, lines[keep] / lengths, lengths, upper)
+
+
+def _guided_options(pose, j, cap, target, part, receiver, k, shapes, other, scale, guide, clear):
+    """Rank distinct, clear elbow bends around the same receiving shoulder."""
+    from mathutils import Matrix
+
+    transform = Matrix(receiver[k])
+    matrix, ref, observed = guide
+    chain = _chain(pose, j, cap[0])
+    options = _contact_angles(chain, target, part, transform, scale)
+    angles = np.zeros((len(options) + 1, 8, 3))
+    angles[1:, j:j + 2] = options
+    poses = moved(pose, angles)
+    fore = poses[:, j + 1]
+    tips = fore[:, :3, 3] + fore[:, :3, :3] @ cap[0]
+    points = np.stack((fore[:, :3, 3], fore[:, :3, 3] + fore[:, :3, :3] @ ref), axis=1)
+    span = max(1., np.linalg.norm(np.diff(observed, axis=0), axis=1).sum())
+    error = (_pixels(matrix, points) - observed[1:]) / span
+    cost = np.sum((error / .20)**2, axis=(1, 2)) + .035 * np.sum(angles**2, axis=(1, 2))
+    valid = np.isfinite(cost) & (np.linalg.norm(angles, axis=2).max(1) <= math.radians(168))
+    # Batch the most frequent obstructions first. The selected candidate
+    # still has to clear the full cast, its own body, props and the ground.
+    order = np.argsort(np.where(valid, cost, np.inf), kind='stable')
+    pairs = [(i, len(shapes) + n) for i in (j, j + 1) for n in (k, 8, k + 1)]
+    shortlist = []
+    for start in range(0, int(valid.sum()), 256):
+        if len(shortlist) >= 192:
+            break
+        batch = order[start:start + 256]
+        batch = batch[valid[batch]]
+        trials = poses[batch]
+        combined = np.concatenate((trials, np.broadcast_to(receiver, trials.shape)), axis=1)
+        shortlist.extend(batch[clear_poses(shapes + other, combined, 0., pairs)])
+    ranked = []
+    for i in shortlist:
+        gap = _gap(cap, fore[i], target, part, transform)
+        if gap < .035 * scale:
+            ranked.append((cost[i] + (gap / (.012 * scale))**2, i))
+    selected = []
+    for score, i in sorted(ranked):
+        if selected and np.min(np.linalg.norm(points[selected] - points[i], axis=(1, 2))) < .025 * scale:
+            continue
+        if clear(poses[i]):
+            cost[i] = score
+            selected.append(i)
+            if len(selected) == 28:
+                break
+    if selected:
+        state = np.column_stack((points[selected].reshape(-1, 6) / scale, tips[selected] / scale,
+                                 .5 * error[selected].reshape(-1, 4)))
+        return angles[selected, j:j + 2], cost[selected], state
+
+
+def _sequence(samples):
+    """Shortest path through the shoulder contact. Never bridge a missing frame."""
+    path = []
+    for f, (options, cost, points) in sorted(samples.items()):
+        links = None
+        if path and path[-1][0] == f - 1:
+            _, _, previous, cumulative, _ = path[-1]
+            step = np.sum(((points[:, None] - previous) / .09)**2, axis=2)
+            total = step + cumulative
+            links = total.argmin(axis=1)
+            cost = cost + total.min(axis=1)
+        path.append((f, options, points, cost, links))
+    index = None
+    for f, options, _, cost, links in reversed(path):
+        if index is None:
+            index = cost.argmin()
+        yield f, options[index]
+        index = links[index] if links is not None else None
+
+
+def _fixed_targets(shot):
+    """Keep the same receiving arm still when contact moves up to a shoulder."""
+    return {(row['start'] - 1, row['actor'], row['side'], row['target'], row['target_side'])
+            for row in shot.get('reaches', []) if row.get('part') == 'shoulder'}
+
+
 def touch_guides(motion, shot, poses, matrices, pairs, locked, occupied):
-    """Reserve joint solving of both arms for unambiguous, corroborated contacts."""
+    """Require consecutive evidence for the actual landmarks involved in a touch."""
     guides = {}
     motion.touch_edges = {}
+    motion.touch_pairs = {}
+    pivots = _fixed_targets(shot)
     for row in shot.get('reaches', []):
         a, j = row['actor'], _ARM[row['side']]
         b, k = row['target'], _ARM[row['target_side']]
@@ -334,6 +443,10 @@ def touch_guides(motion, shot, poses, matrices, pairs, locked, occupied):
         if locked & hands or any(motion.links[name].held for name in (a, b)):
             continue
         seen = defaultdict(dict)
+        shoulder = row.get('part') == 'shoulder'
+        approach = (row.get('part') == 'upper_arm' and
+                    (row['end'], a, row['side'], b, row['target_side']) in pivots)
+        weak = set()
         for f in range(row['start'], row['end'] + 1):
             if (f not in poses or hands.intersection(occupied.get(f, ()))
                     or a not in pairs[f] or b not in pairs[f]):
@@ -344,20 +457,39 @@ def touch_guides(motion, shot, poses, matrices, pairs, locked, occupied):
             for name, arm in ((a, j), (b, k)):
                 key = pairs[f][name]
                 landmarks = points.get(key, {})
-                if any(tag not in landmarks for tag in CHAINS[arm]):
+                if not landmarks:
                     break
                 pose = poses[f][name]
                 shoulders = {CHAINS[n][0]: tuple(_pixels(matrices[f], pose[n, :3, 3])) for n in (4, 6)}
                 person = next(p for p in r['people'] if p['id'] == key)
                 if pose[9, 2, 3] <= pose[8, 2, 3] or _reversed(person, shoulders, motion.size, arm):
                     break
+                if (shoulder or approach) and name == b:
+                    anchor = _observed(person, CHAINS[k][0], motion.size, .55)
+                    source = observations[0]
+                    span = np.linalg.norm(np.diff(source, axis=0), axis=1).sum()
+                    elbow = _observed(person, CHAINS[k][1], motion.size) if approach else anchor
+                    if not anchor or not elbow or span < .04 * min(motion.size):
+                        break
+                    offset = _landmark(source[2], np.array([anchor, elbow]), row['part'])[-1]
+                    if np.linalg.norm(offset) > .4 * span:
+                        break
+                    if CHAINS[k][0] not in landmarks:
+                        weak.add(f)
+                    observations.append(None)  # The receiving arm must stay fixed.
+                    break
+                if any(tag not in landmarks for tag in CHAINS[arm]):
+                    break
                 observations.append(np.array([landmarks[tag][:2] for tag in CHAINS[arm]]))
             if len(observations) == 2:
                 seen[r.get('shot'), pairs[f][a], pairs[f][b]][f] = (matrices[f], *observations)
-        for group in seen.values():
+        for identity, group in seen.items():
+            strong = group.keys() - weak
+            anchors = {f for f in strong if f - 1 in strong or f + 1 in strong}
             for f, guide in group.items():
-                if f - 1 in group or f + 1 in group:
+                if f in anchors or f in weak and (f - 1 in anchors or f + 1 in anchors):
                     guides[f, a, j] = guide
+                    motion.touch_pairs[f, a, j] = identity
     if not guides:
         return guides
     _edge_samples(motion, shot, matrices, pairs, occupied, guides)
@@ -366,7 +498,8 @@ def touch_guides(motion, shot, poses, matrices, pairs, locked, occupied):
 
 def _edge_samples(motion, shot, matrices, pairs, occupied, guides):
     # Transition only inside the same source shot and identity. Stop at a new
-    # declaration, an occupied hand or a frame with a missing elbow.
+    # declaration or an occupied hand. A disappearing wrist just after
+    # release may taper the old pose without extending the contact target.
     blocked = {}
     reserve(shot, blocked)
     for row in shot['reaches']:
@@ -389,6 +522,10 @@ def _edge_samples(motion, shot, matrices, pairs, occupied, guides):
                         break
                     points = direct_poses(r, motion.size).get(track, {})
                     shoulder, elbow, wrist = CHAINS[arm]
+                    if (row.get('part') == 'shoulder' and name == a and step == 1 and d <= 3
+                            and points and elbow not in points and wrist not in points):
+                        motion.touch_edges.setdefault((edge, name, arm, step), {})[f] = matrices[f], []
+                        continue
                     if shoulder not in points:
                         break
                     if elbow not in points:
@@ -470,8 +607,10 @@ def _transitions(scene, start, joints, motion, support, changes):
             poses = moved(world[a], angles)
             points = np.stack([_chain(p, j, ref) for p in poses])
             relative = points[:, 1:] - points[:, :1]
-            screen = _pixels(matrix, points[:, 1:len(observed)])
-            error = np.linalg.norm(screen - observed[1:], axis=(1, 2)) / min(motion.size)
+            error = np.zeros(len(poses))
+            if len(observed):
+                screen = _pixels(matrix, points[:, 1:len(observed)])
+                error = np.linalg.norm(screen - observed[1:], axis=(1, 2)) / min(motion.size)
             step = np.linalg.norm(relative - previous, axis=(1, 2)) / motion.geometry[a][1]
             turn = np.sum(angles**2, axis=(1, 2))
             cost = error**2 + .24 * step**2 + (.001 + (1 - weight)**4 * .025) * turn
@@ -519,6 +658,7 @@ def fit_declared(scene, shot, objects, joints, motion=None):
         parts = dict(joints[b], root=objects[b])
         links = motion.links[b]
         support[b] = _sample(scene, parts, links, start, end, False), links.solids
+    paths = defaultdict(dict)
     for f, entries in sorted(schedule.items()):
         scene.frame_set(f)
         world = {a: _pose(parts) for a, parts in joints.items()}
@@ -548,7 +688,23 @@ def fit_declared(scene, shot, objects, joints, motion=None):
                               prior, clear, arm_guide)
 
             choice = None
-            if guide and _gap(cap, world[a][j + 1], target, part, Matrix(world[b][index])) > .01:
+            if guide and guide[2] is None:
+                # Try the same fixed receiver on both sides of a change of
+                # target. Pulling its elbow into place can cause a snap back.
+                def safe(trial):
+                    return _clear((a, j), {**world, a: trial}, geometry, support, f - start)
+
+                options = _guided_options(world[a], j, cap, target, part, world[b], k, geometry[a][0], geometry[b][0],
+                                          geometry[a][1], (guide[0], motion.refs[a][j], guide[1]), safe)
+                if options:
+                    if len(entries) == 1:
+                        paths[a, j, b, k, motion.touch_pairs[f, a, j]][f] = options
+                        continue
+                    # Simultaneous contacts must see each other's final arms.
+                    angles = np.zeros((8, 3))
+                    angles[j:j + 2] = options[0][0]
+                    choice = angles[j:j + 2], moved(world[a], angles)[0]
+            elif guide and _gap(cap, world[a][j + 1], target, part, Matrix(world[b][index])) > .01:
                 matrix, source, goal = guide
                 receiver = changes[b].get(f - 1) if f > row['start'] else None
                 history = receiver[k:k + 2] if receiver is not None else None
@@ -568,6 +724,10 @@ def fit_declared(scene, shot, objects, joints, motion=None):
                 choice = solve(world[b], None)
             if choice:
                 delta, world[a] = choice
+                changes[a].setdefault(f, np.zeros((8, 3)))[j:j + 2] = delta
+    for (a, j, _, _, _), samples in paths.items():
+        for f, delta in _sequence(samples):
+            if delta.any():
                 changes[a].setdefault(f, np.zeros((8, 3)))[j:j + 2] = delta
     if guides:
         _transitions(scene, start, joints, motion, support, changes)
