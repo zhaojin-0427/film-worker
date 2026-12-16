@@ -3,7 +3,7 @@ import copy
 import os
 import unittest
 
-from film_worker.support_hold import camera_holds, hold_pose_keys
+from film_worker.support_hold import _camera_runs, actor_holds, camera_holds, hold_pose_keys, source_holds
 
 if __package__:
     from . import test_contact_support as fixture
@@ -25,6 +25,41 @@ def samples():
 
 
 class HoldTests(unittest.TestCase):
+    def test_source_repeats_override_jitter_and_stop_at_actual_motion_or_a_cut(self):
+        rows = [dict(frame=f, shot=1 if f <= 6 else 2, people=[], repeat_previous=f not in (1, 5, 9))
+                for f in range(1, 11)]
+        self.assertEqual(source_holds(rows, 1, 10), {2: 1, 3: 1, 4: 1, 6: 5, 8: 7, 10: 9})
+        self.assertEqual(source_holds(rows, 3, 8), {4: 3, 6: 5, 8: 7})
+        self.assertIsNone(source_holds(samples()[1], 1, 5))
+        for flag in (False, None, 1, 'true'):
+            rows[3]['repeat_previous'] = flag
+            self.assertEqual(source_holds(rows, 3, 4), {})
+
+    def test_only_protect_verified_frames_inside_a_sparse_root_hold(self):
+        key = dict(uv=[.3, .4], depth=3, anchor=.5, rot=[10, 20, 30])
+        start = dict(key, f=11, pose={'torso': [15, 0, 0]})
+        end = dict(key, f=13)
+        entries = [(11, start), (13, end)]
+        self.assertEqual(actor_holds(entries, {13: 12}), {12: 13})
+        self.assertEqual(actor_holds(entries, {12: 11, 13: 11}), {11: 13})
+        self.assertEqual(actor_holds(entries, {}), {})
+        for edit in (dict(anchor=.52), dict(rot=[10, 20, 31]), dict(pose={}), dict(preset='sit')):
+            self.assertFalse(actor_holds([(11, start), (13, dict(end, **edit))], {13: 12}))
+        self.assertFalse(actor_holds([(11, start), (12, dict(f=12, pose={'head': [3, 2, 1]})),
+                                      (13, end)], {13: 12}))
+
+    def test_shared_camera_respects_explicit_keys_and_other_screen_placements(self):
+        shot = dict(camera=[dict(f=1), dict(f=7)], tracks={'a': [dict(f=4, uv=[.4, .5])],
+                    'b': [dict(f=5, uv=[.5, .5])], 'prop': [dict(f=3, at=[1, 2, 3])]})
+        groups = {'a': {2: 4}, 'b': {2: 5}}
+        self.assertEqual(_camera_runs(shot, groups), {2: 5})
+        self.assertEqual(_camera_runs(shot, dict(reversed(groups.items()))), {2: 5})
+        shot['camera'].insert(1, dict(f=5, lens=52))
+        self.assertFalse(_camera_runs(shot, groups))
+        del shot['camera'][1]
+        shot['tracks']['prop'] = [dict(f=3, uv=[.2, .3])]
+        self.assertFalse(_camera_runs(shot, groups))
+
     def test_crowd_limit_at_either_endpoint_or_interior_vetoes_the_whole_hold(self):
         camera, rows, size = samples()
         for row in rows:
@@ -104,6 +139,49 @@ class HoldTests(unittest.TestCase):
 class BlenderHoldTests(unittest.TestCase):
     run_blender = fixture.ContactSupportTests.run_blender
 
+    def test_hold_interpolated_source_onset_without_changing_surrounding_motion(self):
+        self.run_blender('''
+from compile_shots import build_shot
+from rig_delivery import channel_bags
+import numpy as np
+from copy import deepcopy
+camera = [dict(f=1, eye=[.2, -5, 1], aim=[0, 0, 1]), dict(f=7, eye=[1, -4, 1], lens=50, roll=12)]
+track = [dict(f=1, uv=[.5,.65], anchor=.5, depth=5, pose={'forearm.L': [-40,0,0]}),
+         dict(f=2, uv=[.4,.6], rot=[0,0,5], pose={'torso': [15,0,0]}),
+         dict(f=5, uv=[.4,.6], rot=[0,0,5]),
+         dict(f=7, uv=[.45,.6], rot=[0,0,50], pose={'torso': [55,0,0], 'forearm.L': [-83,0,0]})]
+shot = dict(start=1, end=7, description='hold', camera=camera, bars=[.1, .1], tracks={'hero': track})
+original = deepcopy(shot)
+def build(repeats):
+    rows = [dict(frame=f, shot=1, people=[], repeat_previous=f in repeats) for f in range(1,8)]
+    cam, roots, joints = build_shot(shot, {'hero': dict(kind='actor')}, scene, here / 'assets/基础模型.blend',
+                                    rows, (1280,720))
+    objs = [cam, roots['hero'], *joints['hero'].values(), *cam.children]
+    for obj in [*objs, cam.data]:
+        for bag in channel_bags(obj.animation_data):
+            for curve in bag.fcurves:
+                for k in curve.keyframe_points:
+                    k.interpolation = 'LINEAR'
+    samples = {}
+    for f in range(1,8):
+        scene.frame_set(f)
+        samples[f] = np.r_[np.array([o.matrix_world for o in objs]).ravel(), cam.data.lens]
+    return samples
+baseline, held = build([]), build([4,5])
+assert shot == original
+assert np.max(abs(baseline[3] - baseline[5])) > .1
+for f in range(1,8):
+    expected = 3 if f in (4,5) else f
+    assert np.max(abs(held[f] - baseline[expected])) < 1e-5, (f, expected)
+camera.insert(1, dict(f=4, eye=[.1, -6, .9], lens=46, roll=5))
+baseline, held = build([]), build([4,5])
+for f in range(1,8):
+    # A deliberate pan in the interval must retain the lens and the world
+    # matrices of both the camera and its screen-calibrated actor root.
+    assert np.max(abs(held[f][:32] - baseline[f][:32])) < 1e-5, f
+    assert abs(held[f][-1] - baseline[f][-1]) < 1e-5, f
+''')
+
     def test_resolved_screen_calibration_and_inherited_forearm_survive_interpolation(self):
         camera, rows, size = samples()
         self.run_blender(f'''
@@ -113,7 +191,8 @@ track = [dict(f=1, uv=[.4,.6], anchor=.5, depth=5, pose={{'forearm.L': [-45,0,0]
          dict(f=4, uv=[.45,.6], rot=[0,0,0]),
          dict(f=5, uv=[.48,.6], rot=[0,0,5], preset='stand')]
 shot = dict(start=1, end=5, description='hold', tracks={{'a': track}}, camera={camera!r})
-for rows in ({rows!r}, []):
+legacy = {rows!r}
+for rows, frozen in [(legacy, True), ([], False), ([dict(r, repeat_previous=False) for r in legacy], False)]:
     _, _, parts = build_shot(shot, {{'a': dict(kind='actor')}}, scene, here / 'assets/基础模型.blend',
                              rows, {size!r})
     for tag in ('torso', 'forearm.L'):
@@ -123,7 +202,7 @@ for rows in ({rows!r}, []):
             poses.append(parts['a'][tag].rotation_quaternion.copy())
         for i in (1, 2):
             delta = poses[0].rotation_difference(poses[i]).angle
-            assert delta < .001 if rows else delta > .01, (tag, poses)
+            assert delta < .001 if frozen else delta > .01, (tag, poses)
         assert poses[0].rotation_difference(poses[-1]).angle > .1
 assert 'pose' not in track[2]
 ''')

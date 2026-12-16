@@ -23,7 +23,12 @@ def candidate_starts(scores, dark_transition):
     return starts
 
 
-def detect(source, probe, count, frames):
+def _video_stream(probe):
+    return next(s for s in probe['streams'] if s['codec_type'] == 'video'
+                and not s.get('disposition', {}).get('attached_pic'))
+
+
+def detect(source, probe, count, frames, *, timeline=None, context=None):
     from PIL import Image
 
     def dark_transition(number):
@@ -33,8 +38,17 @@ def detect(source, probe, count, frames):
                     return False
         return True
 
-    stream = next(s for s in probe["streams"] if s["codec_type"] == "video"
-                  and not s.get("disposition", {}).get("attached_pic"))
+    stream = _video_stream(probe)
+    if timeline is not None and context is not None:
+        from .source_cadence import record, scan
+        decoded = scan(source, stream['index'], timeline)
+        if decoded:
+            scores, pixels, size = decoded
+            starts = candidate_starts(scores, dark_transition)
+            cadence = record(pixels, size, timeline, starts, frames.parent)
+            if cadence is not None:
+                context['cadence'] = cadence
+            return starts, ""
     result = subprocess.run([os.getenv("FILM_WORKER_FFMPEG") or "ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(source),
                              "-map", f"0:{stream['index']}", "-an", "-sn", "-dn", "-vf",
                              "scale=320:-2,scdet,metadata=mode=print:key=lavfi.scd.score:file=-",
@@ -45,13 +59,49 @@ def detect(source, probe, count, frames):
     return candidate_starts([float(score) for _, score in hits], dark_transition), ""
 
 
+def restore_luma(stage, source, timeline):
+    """Recover only the plane bytes bound to an existing draft, never rebind its holds."""
+    from .protocol import digest
+
+    path = stage / 'draft-context.json'
+    if not path.is_file() or (stage / 'scene_details.py').is_file():
+        return
+    context = json.loads(path.read_bytes())
+    evidence = context.get('cadence', {})
+    if not (context.get('motion_fit') and context.get('palette_version') and 'sha256' in evidence):
+        return
+    if evidence.get('source_sha256') != timeline['source_sha256']:
+        raise ValueError('停顿观测与原片不符')
+    intake = stage.parent / 'intake'
+    target = intake / 'source-luma.bin'
+    if target.is_file() and digest(target) == evidence['sha256']:
+        return
+
+    from .artifact_staging import staging_directory
+    from .source_cadence import measure, scan
+
+    stream = _video_stream(json.loads((intake / 'probe.json').read_bytes()))
+    decoded = scan(source, stream['index'], timeline)
+    if not decoded or list(decoded[2]) != evidence.get('size'):
+        raise ValueError('无法从原片恢复与草稿尺寸一致的亮度帧')
+    data = measure(decoded[1], decoded[2], len(timeline['pts']), set(context['candidates']))
+    if data is None or hashlib.sha256(data[1]).hexdigest() != evidence['sha256']:
+        raise ValueError('从原片恢复的亮度帧与草稿绑定的摘要不符')
+    with staging_directory(intake, prefix='.luma-') as pending:
+        output = pending / target.name
+        output.write_bytes(data[1])
+        output.replace(target)
+
+
 def prepare(stage, source, intake, timeline, model, *, references=True):
     from PIL import Image
     from .production_palette import PALETTE_VERSION
     from .settings import atomic_json
 
     count = len(timeline["pts"])
-    starts, note = detect(source, json.loads((intake / "probe.json").read_text(encoding="utf-8-sig")), count, intake / "frames")
+    context = dict(timeline=str(intake / "timeline.json"), model=str(model), palette_version=PALETTE_VERSION)
+    starts, note = detect(source, json.loads((intake / "probe.json").read_text(encoding="utf-8-sig")), count,
+                          intake / "frames", timeline=None if references else timeline, context=context)
     if 2 in starts:
         with Image.open(intake / "frames/0001.png") as im:
             if im.convert("L").getextrema()[1] <= 16:
@@ -60,8 +110,7 @@ def prepare(stage, source, intake, timeline, model, *, references=True):
     ranges = list(zip(starts, [v - 1 for v in starts[1:]] + [count]))
     if references:
         reference_sheets(stage / '镜头参考', intake, ranges)
-    context = dict(timeline=str(intake / "timeline.json"), model=str(model),
-                   palette_version=PALETTE_VERSION, candidates=starts, note=note)
+    context.update(candidates=starts, note=note)
     template = dict(objects={}, shots=[dict(start=a, end=b, description="", camera=[dict(f=a)],
                                            tracks={}) for a, b in ranges])
     if not (stage / 'shot-plan.json').is_file():

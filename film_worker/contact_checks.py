@@ -364,6 +364,9 @@ def solve(scene, plan, cast, joints, cameras, timeline, *, motion=None):
             extended.update(fit_stance(motion, scene, shot, objects, joints[start], cameras[start], planted))
             from support_step import bridge_steps
             bridge_steps(scene, group, actors, shot, planted)
+            from support_rise_path import bridge_rise
+            for name, frames in bridge_rise(motion, scene, shot, objects, joints[start], planted).items():
+                motion.changes[name]['rise'] = frames
         for row in group:
             actor = row['name']
             if actor not in changes and actor not in touched and actor not in extended:

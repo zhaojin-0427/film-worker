@@ -1,12 +1,15 @@
 """Only verified, source-space observations may influence draft compilation."""
+import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from film_worker import contact_checks, draft_review, media, motion_cache, preview_cache, production, shot_draft
+from film_worker import (contact_checks, draft_review, media, motion_cache, preview_cache, production, shot_draft,
+                         source_cadence)
 from film_worker.motion_binding import load_observations
 from film_worker.production_palette import PALETTE_VERSION
 from film_worker.protocol import digest
@@ -98,6 +101,87 @@ class MotionBindingTests(unittest.TestCase):
               self.assertRaisesRegex(ValueError, '动作分析未完成')):
             self.worker.prepare_motion(self.source)
         self.assertEqual(media.read_json(self.path), self.context)
+
+    def luma_fixture(self):
+        intake = self.root / 'intake'
+        intake.mkdir()
+        atomic_json(intake / 'probe.json', dict(streams=[
+            dict(index=0, codec_type='video', disposition=dict(attached_pic=1)), dict(index=2, codec_type='video')]))
+        atomic_json(self.stage / 'shot-plan.json', {'authored': True})
+        y = b'\x45' * (160 * 90)
+        uv = b'\x80' * (80 * 90)
+        data = dict(source_sha256=digest(self.source), size=[160, 90], runs=[[1, 2]],
+                    sha256=hashlib.sha256(y * 3).hexdigest())
+        atomic_json(self.path, dict(self.write_motion(self.rows), cadence=data))
+        return intake / 'source-luma.bin', ([0., 0., 0.], (y + uv) * 3, (160, 90)), y * 3
+
+    def test_resumed_windows_compile_recovers_only_the_bound_luma(self):
+        target, decoded, expected = self.luma_fixture()
+        files = (self.path, self.stage / 'shot-plan.json', self.root / 'motion-ready.json',
+                 self.motion / 'tracks.jsonl', self.motion / 'report.json')
+        before = [digest(p) for p in files]
+        with (patch.object(production, 'os', SimpleNamespace(name='nt')),
+              patch.object(self.worker, 'draft_commands', return_value=([], [])),
+              patch.object(self.worker, 'scene_slot', side_effect=RuntimeError('before Blender')),
+              patch.object(self.worker, 'run_model') as model, patch.object(self.worker, 'analyze_motion') as analyze,
+              patch.object(source_cadence, 'scan', return_value=decoded) as scan):
+            for existing in (None, b'bad', b'\x00' * len(expected), expected):
+                if existing is not None:
+                    target.write_bytes(existing)
+                scan.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, 'before Blender'):
+                    self.worker.complete_draft(self.source, '')
+                if existing == expected:
+                    scan.assert_not_called()
+                else:
+                    scan.assert_called_once_with(self.source, 2, self.timeline)
+                self.assertEqual(target.read_bytes(), expected)
+                self.assertEqual([digest(p) for p in files], before)
+            model.assert_not_called()
+            analyze.assert_not_called()
+
+    def test_new_windows_draft_uses_only_the_initial_scan(self):
+        _, decoded, _ = self.luma_fixture()
+        (self.stage / 'shot-plan.json').unlink()
+        self.worker.recovery_at_start = dict(phase='codex', state='completed')
+        with (patch.object(production, 'os', SimpleNamespace(name='nt')),
+              patch.object(self.worker, 'author_prompt', return_value=''), patch.object(self.worker, 'accept_evidence'),
+              patch.object(self.worker, 'draft_commands', return_value=([], [])),
+              patch.object(self.worker, 'scene_slot', side_effect=RuntimeError('before Blender')),
+              patch.object(self.worker, 'run_model') as model, patch.object(shot_draft, 'restore_luma') as restore,
+              patch.object(source_cadence, 'scan', return_value=decoded) as scan):
+            with self.assertRaisesRegex(RuntimeError, 'before Blender'):
+                self.worker.author(self.source)
+            scan.assert_called_once_with(self.source, 2, self.timeline)
+            restore.assert_not_called()
+            model.assert_not_called()
+
+    def test_rescan_must_reproduce_the_original_bytes_before_replacement(self):
+        target, decoded, _ = self.luma_fixture()
+        target.write_bytes(b'old')
+        _, raw, size = decoded
+        for replacement in (None, ([], raw, (90, 160)), ([], raw[:-1], size), ([], b'0' + raw[1:], size)):
+            with (patch.object(source_cadence, 'scan', return_value=replacement),
+                  self.assertRaisesRegex(ValueError, '亮度帧')):
+                shot_draft.restore_luma(self.stage, self.source, self.timeline)
+            self.assertEqual(target.read_bytes(), b'old')
+        with patch.object(source_cadence, 'scan') as scan, self.assertRaisesRegex(ValueError, '原片'):
+            shot_draft.restore_luma(self.stage, self.source, dict(self.timeline, source_sha256='other'))
+        scan.assert_not_called()
+
+    def test_unbound_or_legacy_drafts_do_not_require_a_luma_scan(self):
+        target, _, _ = self.luma_fixture()
+        bound = media.read_json(self.path)
+        with patch.object(source_cadence, 'scan') as scan:
+            for context in (self.write_motion(self.rows), dict(bound, cadence={'runs': []}),
+                            dict(bound, motion_fit=None), dict(bound, palette_version=None)):
+                atomic_json(self.path, context)
+                shot_draft.restore_luma(self.stage, self.source, self.timeline)
+            atomic_json(self.path, bound)
+            (self.stage / 'scene_details.py').touch()
+            shot_draft.restore_luma(self.stage, self.source, self.timeline)
+            scan.assert_not_called()
+        self.assertFalse(target.exists())
 
     def test_prepared_resume_checks_binding_when_inputs_are_replaced_or_disabled(self):
         def prepare(source, scene, meta, **kwargs):

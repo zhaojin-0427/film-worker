@@ -19,7 +19,7 @@ import contact_checks
 from motion_binding import load_observations
 from preview_cache import SIGNATURES, write_signatures
 from shot_draft import inputs_hash
-from support_hold import camera_holds, hold_pose_keys
+from support_hold import actor_holds, camera_holds, hold_pose_keys, lock_repeats, source_holds
 from production_palette import (ACTOR_ROLES, KEY_ENERGY, PALETTE, PALETTE_VERSION, PROP_ROLES, ROLE_PROPERTY,
                                 VERSION_PROPERTY, admit_skylight, apply_palette, color, material, prepare_palette)
 
@@ -306,7 +306,9 @@ def build_shot(shot, definitions, scene, library, rows=(), size=None):
     collection = bpy.data.collections.new(f"F{start}–{end}")
     scene.collection.children.link(collection)
     cam = camera_for(shot, collection, scene)
-    holds = camera_holds(shot['camera'], rows, size) if rows else {}
+    repeats = source_holds(rows, start, end)
+    fallback = camera_holds(shot['camera'], rows, size) if rows and repeats is None else {}
+    groups = {}
     roots, joints = {}, {}
     for name in shot["tracks"]:
         spec = definitions[name]
@@ -328,8 +330,12 @@ def build_shot(shot, definitions, scene, library, rows=(), size=None):
             ob.parent = target
         height = positive(spec.get("height", spec.get("size", [1, 1, 1.72 if name in joints else 1])[2]))
         entries = object_keys(track, start, end)
-        if holds and name in joints:
-            entries = hold_pose_keys(entries, holds)
+        if name in joints and repeats:
+            entries = list(entries)
+            if holds := actor_holds(entries, repeats):
+                groups[name] = holds
+        elif name in joints and fallback:
+            entries = hold_pose_keys(entries, fallback)
         for f, entry in entries:
             if "uv" in entry:
                 if parent or "at" in entry:
@@ -347,6 +353,7 @@ def build_shot(shot, definitions, scene, library, rows=(), size=None):
             elif "pose" in entry or "preset" in entry:
                 raise ValueError(f"{name} 需要 actor 类型才能调整关节")
     film_bars(shot, cam, collection, scene)
+    lock_repeats(cam, shot, roots, joints, groups)
     return cam, roots, joints
 
 

@@ -10,7 +10,8 @@ else:
     import test_contact_support as fixture
 
 if find_spec('numpy'):
-    from film_worker.support_recovery import _entry, _tail
+    import numpy as np
+    from film_worker.support_recovery import _entry, _held_pose, _tail
 
 
 @unittest.skipUnless(find_spec('numpy'), 'requires NumPy')
@@ -33,6 +34,32 @@ class RecoveryEvidenceTests(unittest.TestCase):
 
     def entry(self):
         return _entry(self.rows, self.pairs, self.projected, 'runner', (1024, 768), 25.)
+
+    def test_allow_only_the_same_fitted_arm_on_a_matching_pose_and_camera(self):
+        poses = {f: {'runner': np.tile(np.eye(4), (10, 1, 1))} for f in (102, 103)}
+        matrices = {f: np.eye(3, 4) for f in poses}
+        fitted = {'left_wrist': [102, 103]}
+
+        def held(changes=fitted):
+            return _held_pose('runner', 103, poses, matrices, self.projected, changes)
+
+        self.assertTrue(held({}))
+        current = poses[103]['runner']
+        current[5, 0, 3] = .1
+        self.assertTrue(held())
+        self.assertFalse(held({'right_wrist': [102, 103]}))
+        self.assertFalse(held({'left_wrist': [103]}))
+        for k in (0, 4, 6, 7, 8, 9):
+            current[k, 1, 3] = .02
+            self.assertFalse(held(), k)
+            current[k, 1, 3] = 0
+        matrices[103][0, 3] = 1
+        self.assertFalse(held())
+        matrices[103][0, 3] = 0
+        self.projected[103]['runner']['left_elbow'] = (695, 364)
+        self.assertFalse(held())
+        del self.projected[103]['runner']['left_elbow']
+        self.assertFalse(held())
 
     def test_close_pelvis_and_two_normal_matches_confirm_a_short_gap(self):
         goals, side = self.entry()
@@ -148,7 +175,11 @@ for f in range(1, 10):
                   left_elbow=(755, 343 if low else 255), left_wrist=(749, 452) if low else (681, 294))
     person = dict(id=83, box=[395, 220 if low else 88, 810, 718], detection_confidence=.91,
                   joints={k:dict(x=x,y=y,confidence=.87,source='pose') for k,(x,y) in points.items()})
-    rows.append(dict(frame=f, shot=8, people=[person] if 1<f<9 else []))
+    if f == 6:
+        person['joints']['left_wrist']['x'] += 40
+    if f == 7:
+        person['joints']['left_wrist']['x'] -= 40
+    rows.append(dict(frame=f, shot=8, people=[person] if 1<f<9 else [], repeat_previous=f == 6))
     pairs[f] = {'actor': 83} if 5<=f<9 else {}
 projected[1]['actor'].update(left_shoulder=(635, 590), right_shoulder=(553, 610), left_ankle=(321, 180))
 links = _links(parts, objects, shot['support'])
@@ -182,6 +213,9 @@ del poses[6]['other']
 assert not motion.changes
 assert run() == {root.name}
 assert motion.changes[root.name]['recovery'] == list(range(2, 9))
+assert np.array_equal(poses[5]['actor'], poses[6]['actor'])
+assert not np.shares_memory(poses[5]['actor'], poses[6]['actor'])
+assert not np.allclose(poses[6]['actor'], poses[7]['actor'], atol=1e-4)
 assert not audit_actor(scene, parts, 2, 8)['contacts']
 for f in range(1, 10):
     scene.frame_set(f)

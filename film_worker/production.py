@@ -81,6 +81,7 @@ class Production:
                                 review_bundle=self.local_version / "out/review.zip")
         self.stage = directory / "scene"
         self.stage.mkdir(exist_ok=True)
+        self._fresh_draft = False
         self.output = directory / "out"
         self.output.mkdir(exist_ok=True)
         self.progress = Progress(directory)
@@ -833,6 +834,7 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             self.progress("prepare_draft")
             shot_draft.prepare(self.stage, source, self.root / "intake", self.timeline, BODY_MODEL,
                                references=not (os.name == 'nt' and self.request.get('local_batch')))
+            self._fresh_draft = True
         if self.kind == "prepare":
             self.prepare_motion(source)
         prompt = self.author_prompt(source, repair)
@@ -981,6 +983,10 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             if self.kind == "prepare" and (not shot_draft.current(self.stage) or
                                            (local and (not (self.stage / ACTOR_GEOMETRY).is_file() or
                                                        not shot_draft.compiled_contacts(self.stage)))):
+                # Check the sidecar once on resumed compilation, outside the Blender slot.
+                if local and os.name == 'nt' and not self._fresh_draft:
+                    shot_draft.restore_luma(self.stage, source, self.timeline)
+                self._fresh_draft = False
                 with self.scene_slot():
                     self.progress("draft_compile")
                     with job_metrics.timed(self.root, 'compile'):

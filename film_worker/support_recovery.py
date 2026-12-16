@@ -244,7 +244,29 @@ def _arm(pose, matrix, pts, j, ref, geometry, prior, near):
         return trials[k], directions[ids[k]]
 
 
-def _solve(motion, a, poses, matrices, goals, side, boxes):
+def _held_pose(a, f, poses, matrices, projected, changes):
+    """Compare this performer before and after the free-wrist pass."""
+    old, current = poses[f - 1][a], poses[f][a]
+    # Blender may round two identical quaternion samples one float32 step apart.
+    same = np.max(abs(old - current), axis=(1, 2)) <= 1e-6
+    if not np.array_equal(matrices[f - 1], matrices[f]) or not same[:4].all() or not same[8:].all():
+        return False
+    for j in (4, 6):
+        if same[j:j + 2].all():
+            continue
+        # A previous wrist solve can add jitter to one arm. Only discount
+        # changes on that side if the original projected chain was identical.
+        chain = CHAINS[j]
+        fitted = changes.get(chain[-1], ())
+        before, now = projected[f - 1][a], projected[f][a]
+        if (f - 1 not in fitted or f not in fitted
+                or not np.allclose(old[j, :3, 3], current[j, :3, 3], rtol=0, atol=1e-6)
+                or not all(k in before and k in now and math.dist(before[k], now[k]) <= .001 for k in chain)):
+            return False
+    return True
+
+
+def _solve(motion, a, poses, matrices, goals, side, boxes, repeats):
     from contact_cast import _contacts
     from support_handoff import _world
 
@@ -265,6 +287,11 @@ def _solve(motion, a, poses, matrices, goals, side, boxes):
             if not (_overflow(shapes, trial, matrices[f], boxes[f]) < limit
                     < _overflow(shapes, pose, matrices[f], boxes[f])):
                 break
+        elif f in repeats:
+            # Keep the prior from the first image. Recheck the current cast
+            # below since a different performer may have moved into the way.
+            trial = pose.copy()
+            trial[4:] = keys[f - 1][4:]
         else:
             pts = goals[f]
             trial = _body(pose, matrices[f], motion.centers[a], shapes[9], pts)
@@ -314,7 +341,10 @@ def fit_recovery(motion, scene, shot, objects, joints, poses, matrices, pairs, p
         boxes = _tail(motion.shot_rows, pairs, projected, a, motion.size, max(goals))
         if any(f in planted[root.name] or (a, j) in occupied.get(f, ()) for f in boxes for j in (4, 6)):
             boxes = {}
-        keys = _solve(motion, a, poses, matrices, goals, side, boxes)
+        repeats = {f for f in goals if f - 1 in goals
+                   and motion.shot_rows[f - shot['start']].get('repeat_previous') is True
+                   and _held_pose(a, f, poses, matrices, projected, motion.changes.get(root.name, {}))}
+        keys = _solve(motion, a, poses, matrices, goals, side, boxes, repeats)
         if keys:
             _write(scene, root, parts, keys, {}, shot['start'], shot['end'])
             for f, pose in keys.items():

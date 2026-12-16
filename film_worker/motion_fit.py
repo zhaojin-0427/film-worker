@@ -560,11 +560,14 @@ class SourceMotion:
         from support_plant import fit_plant
         from support_reach import fit_reaches, reserve, touch_guides
         from support_recovery import fit_recovery
+        from support_fold import fit_fold
+        from support_knee import fit_knee
         from support_roll import fit_roll
 
         start, end = shot['start'], shot['end']
         poses, matrices, projected = self._sample(scene, self.shot_rows, joints, camera)
         pairs = pair_tracks(self.shot_rows, projected, *self.size)
+        folded = fit_knee(self, scene, shot, objects, joints, poses, matrices, pairs, projected, planted)
         rolling = fit_roll(self, scene, shot, objects, joints, poses, matrices, pairs, projected, planted)
         if rolling:
             for a in joints:
@@ -676,7 +679,9 @@ class SourceMotion:
         plants = fit_plant(self, scene, shot, objects, joints, poses, matrices, pairs, projected, planted, occupied)
         plants.update(fit_recovery(self, scene, shot, objects, joints, poses, matrices, pairs,
                                    projected, planted, occupied))
-        return rolling | inverted | turned | reached | plants | {objects[a].name for a, keys in changes.items() if keys}
+        folded.update(fit_fold(self, scene, shot, objects, joints, poses, matrices, pairs, projected, planted, occupied))
+        fitted = rolling | inverted | turned | reached | plants | folded
+        return fitted | {objects[a].name for a, keys in changes.items() if keys}
 
     def finish_reach(self, scene, shot, objects, joints):
         from contact_solver import _pose
