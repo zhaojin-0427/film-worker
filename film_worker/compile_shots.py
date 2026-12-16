@@ -431,7 +431,16 @@ def compile_plan(stage, preview):
     scene.frame_set(1)
     contacts = None
     if fixed_palette:
-        contacts = contact_checks.solve(scene, plan, cast, joints, cameras, timeline)
+        motion = None
+        if context.get('motion_fit') and not detail.is_file():
+            from motion_binding import load_observations
+            from motion_fit import SourceMotion
+
+            rows = load_observations(stage, context, timeline)
+            if rows:
+                source = load_actor(stage / context['model'])[0]
+                motion = SourceMotion(rows, timeline['display_size'], source, definitions)
+        contacts = contact_checks.solve(scene, plan, cast, joints, cameras, timeline, motion=motion)
         scene.frame_set(1)
         assert_unchanged(scene, original_actors)
     bpy.data.orphans_purge(do_recursive=True)

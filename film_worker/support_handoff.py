@@ -8,14 +8,14 @@ from mathutils import Vector
 
 if __package__:
     from .contact_cast import _contacts
-    from .contact_math import PAIRS, TAGS, contacts, moved
+    from .contact_math import PAIRS, TAGS, clear_poses, contacts, moved
     from .contact_solver import _bake, _geometry, _pose
     from .contact_support import _links, _sample, _tip
     from .support_ik import _choices
     from .support_solids import penetration
 else:
     from contact_cast import _contacts
-    from contact_math import PAIRS, TAGS, contacts, moved
+    from contact_math import PAIRS, TAGS, clear_poses, contacts, moved
     from contact_solver import _bake, _geometry, _pose
     from contact_support import _links, _sample, _tip
     from support_ik import _choices
@@ -53,6 +53,17 @@ def _editable(ob):
         for curve in _curves(ob) if curve.data_path in ('rotation_quaternion', 'location'))
 
 
+def can_fit(row, objects, joints):
+    prop = objects[row['object']]
+    parts, side = joints[row['actor']], row['side']
+    upper, fore = parts['upper_arm.' + side], parts['forearm.' + side]
+    return (prop.type == 'MESH' and not (prop.parent or prop.children or prop.modifiers or prop.data.shape_keys)
+            and _editable(prop) and not any(prop.lock_location) and max(prop.dimensions) <= .400001
+            and set(upper.children_recursive) == {fore}
+            and all(_editable(ob) and not any(ob.lock_rotation) and ob.rotation_mode == 'QUATERNION'
+                    and ob.parent_type != 'BONE' for ob in (upper, fore)))
+
+
 def _write_prop(prop, locations, moves):
     keys = {f for frame, delta in moves.items() if delta.length_squared
             for f in (frame - 1, frame, frame + 1) if f in locations}
@@ -81,14 +92,20 @@ def _world(shapes, pose, indices):
     return points, np.stack([p.min(0) for p in points]), np.stack([p.max(0) for p in points])
 
 
-def _clear(hand, poses, geometry, support, i, pending=None):
+def _pairs(hand, pending):
     actor, j = hand
-    shapes, scale = geometry[actor]
     arm = (j, j + 1)
     pairs = [pair for pair in PAIRS if any(k in arm for k in pair)]
     if pending and pending[0] == actor:
         pairs = [pair for pair in pairs if pending[1] not in pair and pending[1] + 1 not in pair]
-    if contacts(shapes, poses[actor], .0002 * scale, pairs):
+    return pairs
+
+
+def _clear(hand, poses, geometry, support, i, pending=None, *, self_checked=False):
+    actor, j = hand
+    shapes, scale = geometry[actor]
+    arm = (j, j + 1)
+    if not self_checked and contacts(shapes, poses[actor], .0002 * scale, _pairs(hand, pending)):
         return False
     world = _world(shapes, poses[actor], arm)
     track, solids = support[actor]
@@ -140,7 +157,7 @@ def _surfaces(prop, world, inverse, shoulders):
         yield spread
 
 
-def _targets(prop, camera, arms, previous):
+def _targets(prop, camera, arms, previous, contact_points=None, *, fit_caps=False, sustained=False):
     # A single translation shared by both hands keeps the authored screen centre.
     # Find the closest point on the actual surface for each shoulder separately.
     world = prop.matrix_world.copy()
@@ -155,8 +172,29 @@ def _targets(prop, camera, arms, previous):
     for depth in range(-int(limit * 100), int(limit * 100) + 1):
         shift = ray * (.01 * depth)
         shoulders = [s - shift for s, _, _ in arms]
-        for surfaces in _surfaces(prop, world, inverse, shoulders):
+        alternatives = list(_surfaces(prop, world, inverse, shoulders))
+        if contact_points and alternatives:
+            # A hand arriving from below can touch the lower edge of a card.
+            # Always retain the original nearest and spread alternatives.
+            measured = [p if p is not None else nearest for p, nearest in zip(contact_points, alternatives[0])]
+            # When sharing the item, one wrist may be occluded or just beyond
+            # reach. Retain a useful observation on the other side of the prop.
+            if len(measured) == 2 and all(p is not None for p in contact_points):
+                alternatives[0:0] = [[measured[0], alternatives[0][1]], [alternatives[0][0], measured[1]]]
+            alternatives.insert(0, measured)
+        if sustained:
+            # The nearest corner to the shoulder may be on the far side of
+            # the bent forearm. Include the surfaces facing the actual arm.
+            shoulder, elbow, wrist = arms[0]
+            for point in (elbow, wrist, (elbow + shoulder) * .5):
+                hit, local, _, _ = prop.closest_point_on_mesh(inverse @ (point - shift))
+                if hit:
+                    alternatives.append([world @ local])
+        for surfaces in alternatives:
             score = shift.length_squared + .7 * (shift - previous).length_squared
+            if contact_points:
+                score += .25 * sum((p - q).length_squared for p, q in zip(surfaces, contact_points)
+                                   if q is not None)
             grips = []
             for shoulder, surface, reach in zip(shoulders, surfaces, reaches):
                 delta = shoulder - surface
@@ -170,27 +208,64 @@ def _targets(prop, camera, arms, previous):
                 options.append((score, shift, grips))
                 # The centres of two flat distal caps cannot always touch the
                 # same small mesh without the caps colliding with one another.
-                if len(grips) == 2 and (grips[0] - grips[1]).length < .14:
-                    spare = [g + (s - p).normalized() * .008 for g, s, p in zip(grips, shoulders, surfaces)]
-                    if all((g - shift - p).length < .025 for g, p in zip(spare, surfaces)):
-                        clearance.append((score, shift, spare))
+                if fit_caps or (len(grips) == 2 and (grips[0] - grips[1]).length < .14):
+                    pads = (.008, .019, .024) if sustained else ((.008, .019) if fit_caps else (.008,))
+                    for pad in pads:
+                        spare = [g + (s - p).normalized() * pad for g, s, p in zip(grips, shoulders, surfaces)]
+                        if all((g - shift - p).length < .025 for g, p in zip(spare, surfaces)):
+                            clearance.append((score + pad**2, shift, spare))
     return [row for group in (options, clearance) for row in sorted(group, key=lambda item: item[0])]
 
 
-def _arm_options(hand, arm, grip, prior, poses, geometry, support, i, pending):
+def _arm_options(hand, arm, grip, prior, poses, geometry, support, i, pending, rank=None, obstacle=None, other_props=()):
     actor, j = hand
     options = [(float(np.sum(a**2 + 3 * (a - prior)**2)), a) for a in _choices(*arm, grip)]
+    if rank and hand in rank and options:
+        # Compare swivel options for the SAME physical grip. Source observations
+        # cannot move the prop or relax any reach, clearance or ownership rule.
+        costs = rank[hand](poses[actor], [a for _, a in options])
+        options = [(c + extra, a) for (c, a), extra in zip(options, costs, strict=True)]
+    if not options:
+        return
     trial = poses.copy()
-    angles = np.zeros((8, 3))
-    for cost, delta in sorted(options, key=lambda item: item[0]):
-        angles[j:j + 2] = delta
-        trial[actor] = moved(poses[actor], angles)[0]
-        if _clear(hand, trial, geometry, support, i, pending):
+    angles = np.zeros((len(options), 8, 3))
+    angles[:, j:j + 2] = [delta for _, delta in options]
+    candidates = moved(poses[actor], angles)
+    shapes, scale = geometry[actor]
+    valid = clear_poses(shapes, candidates, .0002 * scale, _pairs(hand, pending))
+    for k in sorted(np.flatnonzero(valid), key=lambda k: options[k][0]):
+        cost, delta = options[k]
+        trial[actor] = candidates[k]
+        if obstacle:
+            # A low 2D error on the far face is not a valid grasp through the
+            # object. Trace the forearm to the contact in the shifted prop frame.
+            prop, inverse, shift, vertices = obstacle
+            elbow = inverse @ (Vector(trial[actor][j + 1, :3, 3]) - shift)
+            line = inverse @ (grip - shift) - elbow
+            if line.length > .002 and prop.ray_cast(elbow, line, distance=line.length - .002)[0]:
+                continue
+            # A thick forearm can still enter the side of the prop tangentially.
+            fore = trial[actor][j + 1]
+            world = geometry[actor][0][j + 1].vertices @ fore[:3, :3].T + fore[:3, 3]
+            hit = penetration(world, vertices)
+            if hit and hit[0] > .01:
+                continue
+            if any(_through(world, item) for item in other_props):
+                continue
+        if _clear(hand, trial, geometry, support, i, pending, self_checked=True):
             yield cost, delta, trial[actor][j:j + 2]
 
 
-def _fit(prop, hands, camera, poses, geometry, support, tips, i, previous, prior_shift):
+def _through(points, item):
+    hit = penetration(points, item)
+    return hit is not None and hit[0] > .01
+
+
+def _fit(prop, hands, camera, poses, geometry, support, tips, i, previous, prior_shift, rank=None, *,
+         sustained=False, other_props=()):
     hands = sorted(hands)
+    if rank:
+        rank = {hand: rank[hand] for hand in hands if hand in rank}
     arms = []
     already_held = set()
     for actor, j in hands:
@@ -202,16 +277,44 @@ def _fit(prop, hands, camera, poses, geometry, support, tips, i, previous, prior
             already_held.add((actor, j))
     if len(already_held) == len(hands):
         return {}, Vector()
-    for _, shift, grips in _targets(prop, camera, arms, prior_shift):
+    contact_points = None
+    if rank:
+        contact_points = [rank[hand].surface(prop) if hand in rank else None for hand in hands]
+        if not any(p is not None for p in contact_points):
+            contact_points = None
+    if rank or sustained:
+        vertices = np.array([prop.matrix_world @ v.co for v in prop.data.vertices])
+    if sustained:
+        other_arms = [p[j + 1, :3, 3] + geometry[a][0][j + 1].vertices @ p[j + 1, :3, :3].T
+                      for a, p in poses.items() for j in (4, 6) if (a, j) not in hands]
+        blocked = {}
+    best = None
+    cache = {}
+    for depth_cost, shift, grips in _targets(prop, camera, arms, prior_shift, contact_points,
+                                            fit_caps=bool(rank) or sustained, sustained=sustained):
+        if best is not None and depth_cost > best[1] + .006:
+            break
+        if sustained:
+            key = tuple(shift)
+            if key not in blocked:
+                blocked[key] = any(_through(arm, vertices + shift[:]) for arm in other_arms)
+            if blocked[key]:
+                continue
         active = [k for k, hand in enumerate(hands) if shift.length_squared or hand not in already_held]
         # Only defer contact with the other moving arm. A stationary grip and
         # the rest of either performer remain obstacles during this search.
         choices = []
         for k in active:
             pending = hands[1 - k] if len(active) == 2 else None
-            options = _arm_options(hands[k], arms[k], grips[k], previous.get(hands[k], 0.),
-                                   poses, geometry, support, i, pending)
-            choices.append(list(islice(options, 4 if pending else 1)))
+            key = k, pending, tuple(shift), tuple(grips[k])
+            if key not in cache:
+                obstacle = None
+                if sustained or (rank and hands[k] in rank):
+                    obstacle = prop, prop.matrix_world.inverted(), shift, vertices + shift[:]
+                options = _arm_options(hands[k], arms[k], grips[k], previous.get(hands[k], 0.),
+                                       poses, geometry, support, i, pending, rank, obstacle, other_props)
+                cache[key] = list(islice(options, 4 if pending else 1))
+            choices.append(cache[key])
             if not choices[-1]:
                 break
         else:
@@ -227,11 +330,25 @@ def _fit(prop, hands, camera, poses, geometry, support, tips, i, previous, prior
                     trial[actor][j:j + 2] = matrices
                     solution[hands[k]] = delta
                 if len(active) == 1 or all(_clear(hand, trial, geometry, support, i) for hand in hands):
-                    poses.update(trial)
-                    return solution, shift
+                    # The first reachable depth can force a sudden swivel across
+                    # the face. Search nearby depths only for such discontinuities.
+                    jump = max((np.linalg.norm(delta - previous[hand]) for hand, delta in solution.items()
+                                if hand in previous), default=0.)
+                    if (not rank and not sustained) or jump < .45:
+                        poses.update(trial)
+                        return solution, shift
+                    cost = sum(item[0] for item in combo) + 200 * depth_cost
+                    if best is None or cost < best[0]:
+                        best = cost, depth_cost, trial, solution, shift
+                    break
+    if best is not None:
+        _, _, trial, solution, shift = best
+        poses.update(trial)
+        return solution, shift
 
 
-def _clearance_fit(frame, label, prop, schedule, camera, poses, geometry, support, tips, i, previous, prior_shift):
+def _clearance_fit(frame, label, prop, schedule, camera, poses, geometry, support, tips, i, previous, prior_shift,
+                   rank=None):
     """A hand just entering or leaving the exchange may obstruct the declared grip."""
     hands = schedule[frame][label]
     busy = {hand for pair in schedule[frame].values() for hand in pair}
@@ -250,7 +367,7 @@ def _clearance_fit(frame, label, prop, schedule, camera, poses, geometry, suppor
             trial[actor] = moved(poses[actor], angles)[0]
             if not _clear(free, trial, geometry, support, i, holding):
                 continue
-            fit = _fit(prop, hands, camera, trial, geometry, support, tips, i, previous, prior_shift)
+            fit = _fit(prop, hands, camera, trial, geometry, support, tips, i, previous, prior_shift, rank)
             if fit is not None and _clear(free, trial, geometry, support, i):
                 solution, shift = fit
                 solution[free] = angles[k:k + 2]
@@ -310,7 +427,7 @@ def _posed(joints, entries):
     return poses
 
 
-def solve_handoffs(scene, shot, objects, joints, camera):
+def solve_handoffs(scene, shot, objects, joints, camera, *, ranks=None):
     """Return keyed frame numbers by plan actor. The caller rechecks actual gaps."""
     schedule = _schedule(shot)
     if not schedule:
@@ -322,18 +439,13 @@ def solve_handoffs(scene, shot, objects, joints, camera):
         geometry = {actor: _geometry(parts) for actor, parts in joints.items()}
         support, tips = {}, {}
         props = {row['object']: objects[row['object']] for row in shot['handoffs']}
-        for ob in props.values():
-            if (ob.type != 'MESH' or ob.parent or ob.children or ob.modifiers or ob.data.shape_keys or
-                    not _editable(ob) or any(ob.lock_location) or max(ob.dimensions) > .400001):
-                return {}
+        persistent = {row['object'] for row in shot['handoffs'] if row.get('persistent')}
         for row in shot['handoffs']:
+            if not can_fit(row, objects, joints):
+                return {}
             actor, side = row['actor'], row['side']
             parts = dict(joints[actor], root=objects[actor])
-            upper, fore = parts['upper_arm.' + side], parts['forearm.' + side]
-            if (set(upper.children_recursive) != {fore} or any(not _editable(ob) or any(ob.lock_rotation)
-                    or ob.rotation_mode != 'QUATERNION' or ob.parent_type == 'BONE' for ob in (upper, fore))):
-                return {}
-            tips[actor, TAGS.index('upper_arm.' + side)] = _tip(fore)
+            tips[actor, TAGS.index('upper_arm.' + side)] = _tip(parts['forearm.' + side])
             if actor not in support:
                 links = _links(parts, objects, shot.get('support'))
                 support[actor] = _sample(scene, parts, links, start, end, False), links.solids
@@ -348,9 +460,22 @@ def solve_handoffs(scene, shot, objects, joints, camera):
                 continue
             poses = {actor: _pose(parts) for actor, parts in joints.items()}
             for name, hands in schedule[frame].items():
+                if name in persistent:
+                    actor, j = hands[0]
+                    matrix = poses[actor][j + 1]
+                    tip = Vector(matrix[:3, :3] @ tips[actor, j] + matrix[:3, 3])
+                    prop = props[name]
+                    hit, point, _, _ = prop.closest_point_on_mesh(prop.matrix_world.inverted() @ tip)
+                    if hit and (prop.matrix_world @ point - tip).length <= .03:
+                        continue
                 args = (camera, poses, geometry, support, tips, frame - start,
-                        changes.get(frame - 1, {}), shifts[name].get(frame - 1, Vector()))
-                fit = _fit(props[name], hands, *args)
+                        changes.get(frame - 1, {}), shifts[name].get(frame - 1, Vector()),
+                        ranks.get(frame) if ranks else None)
+                other_props = ()
+                if name in persistent:
+                    other_props = [np.array([props[k].matrix_world @ v.co for v in props[k].data.vertices]) +
+                                   shifts[k].get(frame, Vector())[:] for k in schedule[frame] if k != name]
+                fit = _fit(props[name], hands, *args, sustained=name in persistent, other_props=other_props)
                 if fit is None and len(hands) == 2:
                     fit = _clearance_fit(frame, name, props[name], schedule, *args)
                 if fit is not None:

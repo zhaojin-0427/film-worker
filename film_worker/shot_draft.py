@@ -7,6 +7,8 @@ import subprocess
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+COMPILE_MODULES = ('production_palette.py', 'actor_guard.py', 'preview_cache.py', 'contact_*.py', 'support_*.py',
+                   'motion_binding.py', 'motion_pairing.py', 'motion_framing.py', 'motion_limb_fit.py', 'motion_fit.py')
 
 
 def candidate_starts(scores, dark_transition):
@@ -102,7 +104,7 @@ def compile_command(blender_prefix, stage):
 
 def inputs_hash(stage):
     digest = hashlib.sha256((HERE / "compile_shots.py").read_bytes())
-    for module in ('production_palette.py', 'actor_guard.py', 'preview_cache.py', 'contact_*.py', 'support_*.py'):
+    for module in COMPILE_MODULES:
         for script in sorted(HERE.glob(module)):
             digest.update(script.read_bytes())
     for name in ("draft-context.json", "shot-plan.json", "scene_details.py", "grips.json"):

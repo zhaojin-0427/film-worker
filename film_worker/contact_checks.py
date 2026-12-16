@@ -163,7 +163,7 @@ def summarize(report):
     return report
 
 
-def solve(scene, plan, cast, joints, cameras, timeline):
+def solve(scene, plan, cast, joints, cameras, timeline, *, motion=None):
     from contact_solver import audit_actor, repair_actor
     from contact_support import audit_support, capture_support, repair_support
 
@@ -172,10 +172,24 @@ def solve(scene, plan, cast, joints, cameras, timeline):
     all_actors = {}
     for shot in plan['shots']:
         start, end = shot['start'], shot['end']
+        # Shot-local floor discovery depends on evaluated visibility, including
+        # when the preceding shot contained scenery but no actors.
+        scene.frame_set(start)
         objects = cast[start]
         ranges = handoff_ranges(shot, plan['objects']) if 'handoffs' in shot else []
         group, actors, planted = [], {}, {}
         options = dict(objects=objects, support=shot.get('support'))
+        if motion and joints[start]:
+            motion.frame_cast(scene, shot, objects, joints[start], cameras[start])
+            from motion_fit import held_contacts
+            persistent = list(held_contacts(shot, plan['objects'], objects)) if shot.get('support') else []
+            if persistent:
+                from support_handoff import can_fit
+                matched = motion.matched_actors(scene, joints[start], cameras[start])
+                scene.frame_set(start)
+                persistent = [h for h in persistent if h['actor'] in matched and can_fit(h, objects, joints[start])]
+                ranges = [*ranges, *persistent]
+                shot = dict(shot, handoffs=ranges)
         for name, limbs in joints[start].items():
             parts = dict(limbs, root=objects[name])
             actor = parts['root'].name
@@ -196,17 +210,26 @@ def solve(scene, plan, cast, joints, cameras, timeline):
             actor_keys = {objects[row['actor']].name: row['actor'] for row in ranges}
             fixed.update(actor_keys)
             _measure_handoffs(scene, entries, actors, 'before_m')
-            written = solve_handoffs(scene, shot, objects, joints[start], cameras[start])
+            if motion and motion.framed:
+                from support_depth import align_depth
+                align_depth(motion, scene, shot, objects, joints[start], cameras[start], planted)
+            ranks = motion.grip_ranks(scene, shot, joints[start], cameras[start]) if motion else None
+            written = solve_handoffs(scene, shot, objects, joints[start], cameras[start], ranks=ranks)
             _measure_handoffs(scene, entries, actors, 'after_m')
             report.setdefault('handoffs', []).extend(entries)
-            for row in group:
-                actor = row['name']
-                if actor not in fixed:
-                    continue
-                support = row['support']
+        # Preserve explicit contacts, then fit only limbs still free to move.
+        # Share the existing post-handoff measurement and cross-cast pass.
+        fitted = set()
+        if motion and joints[start]:
+            fitted = motion.fit_free(scene, shot, objects, joints[start], cameras[start], planted)
+        for row in group:
+            actor = row['name']
+            support = row['support']
+            if actor in fixed:
                 frames = written.get(actor_keys[actor], [])
                 numbers = sorted(set(support['corrected_numbers']).union(frames))
                 support.update(handoff_frames=frames, corrected_numbers=numbers, corrected_frames=len(numbers))
+            if actor in fixed or actor in fitted:
                 row['body']['after'] = audit_actor(scene, actors[actor], start, end)
                 support['after'] = audit_support(scene, actors[actor], start, end, **options)
         if len(group) < 2:
@@ -239,6 +262,8 @@ def solve(scene, plan, cast, joints, cameras, timeline):
             row['body']['after'] = audit_actor(scene, actors[actor], start, end)
             support['after'] = audit_support(scene, actors[actor], start, end, **options)
         _record_cast(group, between(scene, actors, start, end) if changes else before, 'after')
+    if motion:
+        report['motion_fit'] = motion.summary()
     return camera_report(scene, report, all_actors)
 
 

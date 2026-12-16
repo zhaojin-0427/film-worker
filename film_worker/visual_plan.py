@@ -3,9 +3,10 @@ import json
 import math
 import os
 import subprocess
+from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
-from itertools import groupby
+from itertools import combinations, groupby
 from pathlib import Path
 from threading import Event
 
@@ -21,9 +22,13 @@ from .settings import atomic_json, object_hash
 from .state import slot
 
 SEGMENT_LIMIT = 112
-HAND_ACTIONS = ('逐人分别看两只手。手或物先于身体入画时，从首次可见帧就按画面高度和位置设键。'
-                '托物准备、共同接触、分离和收手分别设键，交接后按肘、腕相对胸口的位置核对两只手的去向。'
-                '对有明确持物时段的独立小件，优先用单个实体表达轮廓，在 handoffs 中写明各只手的时段。')
+SOURCE_ACTIONS = '''先用背景和固定物核对推拉、摇移与滚转，给相机设键。按遮挡前后的脸、衣着、运动方向续接角色，检测编号只在局部参考。
+保留近景裁切和画外位置。screen_h 按完整直立身高估算，可大于 1。anchor 是从根沿世界竖直方向的高度比例，0.92 只在直立时近似面部。倾身、腾空或倒置时用髋与支撑点推回根位置，不能把鼻尖当直立参考点。
+逐人按自身左右肩→肘→腕追踪两手，核对腕高过肩、举起与收回。手或物先入画时从首次可见帧设键。腕近只提示核对，凭物件轮廓确认持物手。准备、共持、分离、收手分别设键，分离后核对双方两只手的去向。交接小件优先用独立单件和 handoffs。
+如有翻腾，按蓄力、离地、横身、倒置、回正、落地缓冲和站稳逐段设键。结合头髋脚的相对高度核对整身 rot 和重心，避免只转 torso 或大角度插值走反向。'''
+SOURCE_MEASUREMENTS = ('poses 为[源帧,[[局部编号,关节表],…]]，点为[原图x,y,置信度]，右下为正。'
+                       'observations 为[帧,核对项,编号,…]，腕近列两组编号和自身L/R，框贴边指画面边缘。'
+                       'border_shift 为[起帧,末帧,边缘纹理dx,dy]像素。以上仅为二维线索，缺测不等于出画。')
 
 
 class SelfReviewBlocked(EngineeringValidationError):
@@ -124,7 +129,8 @@ def motion_context(worker, numbers=None):
     cuts = visible.intersection(report.get('cuts', []))
     result = dict(cuts=sorted(cuts), size=size, poses=[],
                   review_frames=[n for n in report.get('review_frames', []) if n in visible])
-    frames, shots = {}, {}
+    frames, shifts, edges = {}, {}, {}
+    previous_shot = None
     last = max(visible, default=0)
     with (folder / "tracks.jsonl").open(encoding="utf-8") as stream:
         for n, line in enumerate(stream, 1):
@@ -135,22 +141,44 @@ def motion_context(worker, numbers=None):
             row = json.loads(line)
             if row['frame'] != n:
                 raise EngineeringValidationError('动作轨道帧号与原片不一致')
-            shots[n] = row.get('shot')
+            if n - 1 not in frames or previous_shot != row.get('shot'):
+                cuts.add(n)
+            previous_shot = row.get('shot')
+            if n not in cuts and row.get('camera_shift'):
+                shifts[n] = row['camera_shift']
             frames[n] = _direct_poses(row, *size)
+            for person in row['people']:
+                if person['id'] in frames[n] and person.get('box'):
+                    x, y, right, bottom = person['box']
+                    gaps = x, y, size[0] - right, size[1] - bottom
+                    sides = ''.join(side for gap, side in zip(gaps, '左上右下') if gap <= .01 * min(size))
+                    if sides:
+                        edges[n, person['id']] = sides
 
+    # Track cuts also include omitted ranges, unlike the source cut list in the prompt.
+    scale = min(size)
+    peaks = _action_peaks(frames, cuts, scale)
+    shifts = _border_motion(shifts, scale)
+    if shifts:
+        result['border_shift'] = shifts
     scores, ranked = {}, {}
     for n, people in frames.items():
         if not people:
             continue
         # Never infer a turn or a continuous group across a cut or an unseen gap.
-        before = frames.get(n - 1, {}) if n not in cuts and shots.get(n - 1) == shots[n] else {}
-        after = frames.get(n + 1, {}) if n + 1 not in cuts and shots.get(n + 1) == shots[n] else {}
-        score, ranked[n] = _motion_rank(people, before, after, min(size))
+        before = frames.get(n - 1, {}) if n not in cuts else {}
+        after = frames.get(n + 1, {}) if n + 1 not in cuts else {}
+        score, ranked[n] = _motion_rank(people, before, after, scale)
+        if n in peaks:
+            bonus, keys, _ = peaks[n]
+            ranked[n].sort(key=lambda k: k not in keys)
+            score += bonus
         scores[n] = score + 2 * (not before or not after)
 
     # Bound the serialized payload even for crowds. Leave room for both ends and
     # several turns, then prefer strong motion away from already selected poses.
     budget, limit = (12000, 24) if numbers is None else (6400, 16)
+    result['observations'] = []
     remaining = budget - len(compact(result))
     spacing = max(3, len(visible) / limit)
     distance = dict.fromkeys(scores, spacing)
@@ -159,23 +187,127 @@ def motion_context(worker, numbers=None):
         n = ends.pop(0) if ends else max(scores, key=lambda f: scores[f] * (.35 + .65 * distance[f] / spacing))
         del scores[n]
         selected = []
+        _, keys, cue = peaks.get(n, (0, (), None))
+        # Reserve room for the pair, then include other people when there is space.
+        slots = min(1 + len(scores), limit - len(result['poses']))
         for key in ranked[n]:
             person = [key, frames[n][key]]
-            if len(compact([n, selected + [person]])) + 1 <= min(remaining, budget // 6):
+            cap = remaining if len(selected) < 2 else remaining // slots
+            if len(compact([n, selected + [person]])) + 1 <= min(cap, budget // 6):
                 selected.append(person)
         if not selected:
             break
         result['poses'].append([n, selected])
         remaining -= len(compact([n, selected])) + 1
+        if cue and set(keys) <= dict(selected).keys() and len(compact(cue)) + 1 <= remaining:
+            result['observations'].append(cue)
+            remaining -= len(compact(cue)) + 1
         for other in scores:
             distance[other] = min(distance[other], abs(n - other))
     result['poses'].sort()
+    previous_edges = {}
+    for n, people in result['poses']:
+        for key, _ in people:
+            sides = edges.get((n, key))
+            cue = [n, '框贴边', key, sides]
+            if sides and sides != previous_edges.get(key) and len(compact(cue)) + 1 <= remaining:
+                result['observations'].append(cue)
+                remaining -= len(compact(cue)) + 1
+            previous_edges[key] = sides
+    result['observations'].sort()
     return compact(result)
+
+
+def _border_motion(shifts, scale):
+    """Summarize only uninterrupted, measured border flow. Never bridge missing estimates."""
+    spans = []
+    for _, run in groupby(enumerate(shifts), key=lambda pair: pair[1] - pair[0]):
+        numbers = [n for _, n in run]
+        dx, dy = (round(sum(axis)) for axis in zip(*(shifts[n] for n in numbers)))
+        if math.hypot(dx, dy) >= .02 * scale:
+            spans.append([numbers[0] - 1, numbers[-1], dx, dy])
+    return sorted(sorted(spans, key=lambda r: -math.hypot(*r[2:]))[:3])
+
+
+def _pose_cues(people, scale):
+    """Yield screen-space relations only. Proximity alone cannot establish a grip."""
+    hands = []
+    for key, points in sorted(people.items()):
+        span = 0
+        raised, inverted = {}, 0
+        if 'left_shoulder' in points and 'right_shoulder' in points:
+            span = math.dist(points['left_shoulder'][:2], points['right_shoulder'][:2])
+        for side in ('left', 'right'):
+            shoulder = points.get(side + '_shoulder')
+            hip = points.get(side + '_hip')
+            wrist = points.get(side + '_wrist')
+            if wrist:
+                hands.append((key, side[0].upper(), wrist[:2], span))
+            if shoulder and hip:
+                inverted = max(inverted, (shoulder[1] - hip[1]) / scale)
+            if shoulder and wrist and shoulder[1] - wrist[1] > .04 * scale:
+                raised[side[0].upper()] = (shoulder[1] - wrist[1]) / scale
+        if inverted > .06:
+            yield ('髋高于肩', key), inverted
+        elif raised:
+            yield ('腕高于肩', key, ''.join(raised)), max(raised.values())
+    for (a, left, p, sa), (b, right, q, sb) in combinations(hands, 2):
+        # Allow for a close-up. Coincident wrists of one detection can be duplicates.
+        radius = max(.08 * scale, min(.2 * scale, .45 * max(sa, sb)))
+        gap = math.dist(p, q)
+        if gap <= radius and (a != b or gap):
+            yield ('腕近', a, left, b, right), 1 - gap / radius
+
+
+def _action_peaks(frames, cuts, scale):
+    """Keep one extremum per uninterrupted observation and check both sides of the action."""
+    runs, peaks = defaultdict(list), {}
+    for n, people in frames.items():
+        for cue, strength in _pose_cues(people, scale):
+            groups = runs[cue]
+            if not groups or n in cuts or n > groups[-1][-1][0] + 1:
+                groups.append([])
+            groups[-1].append((n, strength))
+
+    def keep(n, score, keys, label=None):
+        if n not in peaks or score > peaks[n][0]:
+            peaks[n] = score, keys, label
+
+    for cue, groups in runs.items():
+        kind, actor = cue[:2]
+        keys = cue[1::2]
+        for group in groups:
+            peak, strength = max(group, key=lambda p: p[1])
+            bonus = {'髋高于肩': 11, '腕近': 7, '腕高于肩': 5}[kind]
+            keep(peak, bonus + 3 * strength, keys, [peak, *cue])
+            if kind == '腕高于肩':
+                continue
+            # Stop at a shot boundary or lost identity. A visible ankle after inversion
+            # is an opportunity to inspect the landing, never proof of ground contact.
+            for edge, step in ((group[0][0], -1), (group[-1][0], 1)):
+                for n in range(edge + step, edge + step * 13, step):
+                    if max(n, n - step) in cuts or not set(keys) <= frames.get(n, {}).keys():
+                        break
+                    people = frames[n]
+                    if kind == '腕近':
+                        if all(any(j.endswith('_wrist') for j in people[k]) for k in keys):
+                            keep(n, 4, keys)
+                            break
+                    else:
+                        points = people[actor]
+                        if any(all(side + joint in points for joint in ('_shoulder', '_hip', '_ankle')) and
+                               points[side + '_shoulder'][1] < points[side + '_hip'][1] < points[side + '_ankle'][1]
+                               for side in ('left', 'right')):
+                            keep(n, 8, keys, [n, '核对落地' if step > 0 else '核对支撑', actor])
+                            break
+    return peaks
 
 
 def _direct_poses(row, width, height):
     from .motion_alignment import MIN_CONFIDENCE
 
+    if row.get('excluded'):
+        return {}
     ids = [p['id'] for p in row['people']]
     poses = {}
     for person in row['people']:
@@ -342,15 +474,45 @@ def normalize_parts(objects):
         normalize(name, spec)
 
 
+def _overview_frames(count, shots, context):
+    """Spend the existing overview slots on measured actions, then fill the largest gaps."""
+    numbers = {1, count, *(shot[k] for shot in shots for k in ('start', 'end'))}
+    target = len(numbers.union(range(1, count + 1, max(1, count // 32))))
+    # A dense cut list can already contain almost all the uniform samples.
+    # Keep every shot boundary, then prioritize motion cues over ordinary poses.
+    cues = {n for n, label, *_ in context.get('observations', []) if label != '框贴边'}
+    for n in sorted((n for n, _ in context['poses']), key=lambda f: f not in cues):
+        if len(numbers) >= target:
+            break
+        numbers.add(n)
+    for start, end, *_ in context.get('border_shift', []):
+        if len(numbers.union((start, end))) <= target:
+            numbers.update((start, end))
+    while len(numbers) < target:
+        ordered = sorted(numbers)
+        a, b = max(zip(ordered, ordered[1:]), key=lambda pair: pair[1] - pair[0])
+        numbers.add((a + b) // 2)
+    return sorted(numbers)
+
+
 def first_pass(worker, old, phase, instruction):
     frames = Frames(worker, False)
+    measurements = motion_context(worker)
     if worker.count <= SEGMENT_LIMIT:
         numbers = range(1, worker.count + 1)
         scope = ('附图覆盖全部源帧。本次同时完成布局与动作关键帧，按转折、接触、交接和停顿设键。'
                  '用 uv 和 screen_h 或 depth 定位，执行端负责投影换算。省略不变字段，约 2400 token。')
     else:
-        numbers = sorted({1, worker.count, *range(1, worker.count + 1, max(1, worker.count // 32)),
-                          *(shot[k] for shot in old['shots'] for k in ('start', 'end'))})
+        context = json.loads(measurements)
+        numbers = _overview_frames(worker.count, old['shots'], context)
+        shown = set(numbers)
+        for field in ('cuts', 'review_frames'):
+            context[field] = sorted(set(context[field]).intersection(shown))
+        for field in ('poses', 'observations', 'border_shift'):
+            if field in context:
+                context[field] = [row for row in context[field] if row[0] in shown and
+                                  (field != 'border_shift' or row[1] in shown)]
+        measurements = compact(context)
         scope = ('本次只做全片布局。每轨先写首帧和关键转折，约 2000 token。'
                  '程序稍后按连续帧分段补充动作，只能细化已有轨道，不能增补人物。')
     pictures = sheets(worker.root, frames, paired=False, numbers=numbers, prefix='overview')
@@ -361,13 +523,14 @@ def first_pass(worker, old, phase, instruction):
 用 JSON 对象返回，禁止代码块和省略号。格式 {{"action":"write","notes":"中文制作记录，含帧段、标定与残留偏差","plan":{{"objects":...,"shots":[...]}}}}。
 候选切点只供参考。遮挡、甩动、闪光、转身和快速运镜时，空间连续就保持同一镜头、机位轨迹和人物 ID。
 先建齐会入画的角色和关键道具，人物按身份固定配色，不随左右位置、遮挡或跟踪编号交换。保留进出画轨迹、前后层次、支撑面和动作转折。
-{scope}持续手持可挂接前臂，交接或抛接用独立轨道。静止段保持。{HAND_ACTIONS}
+{scope}持续手持可挂接前臂，交接或抛接用独立轨道。静止段保持。
 优先把关键帧用于人物和交互物。保留支撑、遮挡、透视所需的几何，远景按主要轮廓合并，不逐个搭建装饰、文字和灯具。
 复杂物件用 group，parts 为数组，如 [{{"name":"floor","kind":"box","size":[8,8,0.1],"at":[0,0,-0.05]}}]。不要使用图片贴片。{quality.L3_RULES}
 {prompt_table()}
 {schema}
 候选镜头 {compact(old)}
-动作测量为[源帧号,人物列表]，关节是原画面 x、y 像素和置信度，遮挡缺失的点用相邻帧和固定骨长推断。{motion_context(worker)}
+{SOURCE_ACTIONS}
+{SOURCE_MEASUREMENTS}{measurements}
 {instruction}"""
 
     def validate(result):
@@ -417,12 +580,32 @@ def segments(shots, count, limit=SEGMENT_LIMIT):
 
 
 def sample_track(track, start, end):
+    """Show the compiler's effective calibration at real keys, without editing the plan."""
     inside = [key for key in track if start <= key['f'] <= end]
     if len(inside) > 7:
-        return [inside[round(i * (len(inside) - 1) / 6)] for i in range(7)]
+        inside = [inside[round(i * (len(inside) - 1) / 6)] for i in range(7)]
     before = [key for key in track if key['f'] < start]
     after = [key for key in track if key['f'] > end]
-    return before[-1:] + inside + after[:1]
+    selected = {key['f'] for key in before[-1:] + inside + after[:1]}
+    # A pose-only predecessor does not locate the actor. Preserve the last position as well.
+    position = next((key for key in reversed(before) if 'uv' in key or 'at' in key), None)
+    if position:
+        selected.add(position['f'])
+    samples, calibration, camera = [], {}, {}
+    for key in track:
+        if 'at' in key:
+            calibration = {}
+        if 'uv' in key:
+            if 'screen_h' in key or 'depth' in key:
+                calibration = {'anchor': 0}
+            calibration.update({k: key[k] for k in ('anchor', 'depth', 'screen_h') if k in key})
+            key = {**calibration, **key}
+        if any(k in key for k in ('eye', 'aim', 'lens', 'roll')):
+            camera.update(key)
+            key = camera.copy()
+        if key['f'] in selected:
+            samples.append(key)
+    return samples
 
 
 def segment_handoffs(shot, objects, start, end, ranges):
@@ -696,14 +879,14 @@ def refine(worker, phase, plan, instruction):
                 images += sheets(worker.root, frames, paired=True, numbers=sorted(frames.focus),
                                  prefix=tag + '-detail', detail=True)
                 frames.focus.clear()
-            tasks.append((shot, numbers, tag, images, focus))
+            tasks.append((shot, numbers, tag, images, focus, visible))
         if paired:
             frames.finish()
 
     stop_dispatch = Event()
 
     def run(task):
-        shot, numbers, tag, images, focus = task
+        shot, numbers, tag, images, focus, visible = task
         start, end = numbers[0], numbers[-1]
         tracks = {'$camera': shot['camera'], **shot['tracks']}
         objects = {key: {field: value for field, value in spec.items() if field != 'parts'}
@@ -719,7 +902,7 @@ def refine(worker, phase, plan, instruction):
             mode += (f'本段可能入画或无法确定的相交、脱手风险在 {frame_ranges(risks)}。'
                      '仅以对比画面为依据。画外接触、遮挡下无法确认的现象和轻微偏差只记入 notes。')
         if phase == 'codex':
-            mode += HAND_ACTIONS + ('如有明确交接，补充本段全部持物时间。可在 patch 中单独给出 handoffs 数组或同时修改 changes，'
+            mode += SOURCE_ACTIONS + ('如有明确交接，补充本段全部持物时间。可在 patch 中单独给出 handoffs 数组或同时修改 changes，'
                      '例 [{"object":"物件ID","actor":"人物ID","side":"R","start":起帧,"end":末帧}]。'
                      '仅无挂接的独立单件小道具，各边不超过 0.4 米。角色自身 L/R，同时最多两手。'
                      f"当前镜头持物声明 {compact(shot.get('handoffs', []))}。")
@@ -732,13 +915,13 @@ def refine(worker, phase, plan, instruction):
 若修改，给 {{"action":"patch","notes":"中文修改记录","changes":{{"对象ID":[{{"f":帧号,"pose":{{"torso":[角度,0,0]}}}}]}}}}。
 只给需要修改的字段，限本段。先处理最重要的转折，约 1200 token 内。不要返回完整镜头表。
 轨道用世界坐标 at 米或左上原点的 uv 比例搭配 screen_h 或 depth。人物在同一镜头同一轨道改动 uv 或重标定时，
-省略 anchor 沿用当前定位点（如面部 0.92），切回脚底须显式写 anchor=0。切镜或从 at 切回 uv 时重新标定。
+省略 anchor 沿用当前定位点，切回脚底须显式写 anchor=0。切镜或从 at 切回 uv 时重新标定。
 rot、pose 为本地XYZ角度绝对值，
 朝向 -Y，Z 朝上，前伸手臂为负 X。pose 允许 torso、head、upper_arm.L/R、forearm.L/R、thigh.L/R、shin.L/R。
 相机 $camera 可用 eye、aim、lens、roll。密集轨道 {compact(dense)} 每帧已有键，避免单帧跳变。其余轨道线性插值。
 对象和挂接关系 {compact(objects)}。有父物体时 at、rot 使用父级局部坐标，不要修改为 uv。
-片段内轨道抽样 {compact(samples)}
-动作分析为[帧号,人物列表]，点为[源图x,y,置信度]。注意遮挡和误识别。{motion_context(worker, numbers)}
+轨道抽样（含邻键，uv 已展开继承标定）{compact(samples)}
+{SOURCE_MEASUREMENTS}{motion_context(worker, visible)}
 {projection_context(worker, numbers) if paired else ''}"""
         prompt = f"""你是白模制作员，只根据附图和数据判断，不使用工具，不委派。{mode}
 范围 {frame_ranges(numbers)}，每格底部是源帧号。{shot['description']}。{instruction}

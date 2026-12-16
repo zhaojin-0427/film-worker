@@ -359,12 +359,14 @@ class Production:
             contacts.is_file() and saved.get('contacts') == digest(contacts)
             and saved.get('draft_inputs') == shot_draft.inputs_hash(self.stage)
             and saved.get('review_artifacts') and saved['review_artifacts'] == self.review_artifacts())
-        if verified and self.request.get('local_batch') and self.request.get('motion_models'):
-            stamp = model_recovery.read_state(self.root / 'motion-ready.json')
+        if verified and self.request.get('local_batch') and self.kind == 'prepare':
             context = model_recovery.read_state(self.stage / 'draft-context.json')
-            inputs = motion_cache.identity(self.timeline['source_sha256'], context.get('candidates'), self.count)
-            verified = (stamp.get('inputs') == inputs and bool(stamp.get('files')) and
-                        stamp['files'] == motion_cache.manifest(self.root / 'motion', inputs))
+            files = None
+            if self.request.get('motion_models'):
+                inputs = motion_cache.identity(self.timeline['source_sha256'], context.get('candidates'), self.count)
+                files = self.ready_motion(inputs)
+                verified = bool(files)
+            verified = verified and context.get('motion_fit') == self.motion_fit(context, files)
         if verified and all(saved.get(k) == v for k, v in identity.items()) and (
                 "issues" in repair or (scene.is_file() and meta.is_file()
                                        and saved.get("scene") == digest(scene) and saved.get("meta") == digest(meta))):
@@ -831,9 +833,8 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             self.progress("prepare_draft")
             shot_draft.prepare(self.stage, source, self.root / "intake", self.timeline, BODY_MODEL,
                                references=not (os.name == 'nt' and self.request.get('local_batch')))
-        if self.kind == "prepare" and self.request.get("motion_models"):
-            with job_metrics.timed(self.root, 'motion'):
-                self.prepare_motion(source)
+        if self.kind == "prepare":
+            self.prepare_motion(source)
         prompt = self.author_prompt(source, repair)
         saved, self.recovery_at_start = self.recovery_at_start, {}
         phase = saved.get("phase")
@@ -865,17 +866,49 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             self.run_model(prompt, name)
         self.complete_draft(source, prompt)
 
-    def prepare_motion(self, source):
-        folder = self.root / "motion"
-        cuts = media.read_json(self.stage / "draft-context.json")["candidates"]
-        stamp = self.root / "motion-ready.json"
-        inputs = motion_cache.identity(self.timeline['source_sha256'], cuts, self.count)
-        cache = Path(self.request['resources']).parent / 'motion-cache' if self.request.get('local_batch') else None
-        saved = model_recovery.read_state(stamp)
+    def ready_motion(self, inputs):
+        saved = model_recovery.read_state(self.root / 'motion-ready.json')
         if (saved.get('inputs') == inputs and saved.get('files')
-                and saved['files'] == motion_cache.manifest(folder, inputs)):
-            job_metrics.record(self.root, motion_reused=1)
-            return
+                and saved['files'] == motion_cache.manifest(self.root / 'motion', inputs)):
+            return saved['files']
+
+    def motion_fit(self, context, files):
+        if not (files and self.request.get('local_batch') and context.get('palette_version')):
+            return None
+        count = media.read_json(self.root / 'motion/report.json').get('track_count')
+        if type(count) is int and count > 0:
+            return {name: files[name] for name in ('report.json', 'tracks.jsonl')}
+
+    def prepare_motion(self, source):
+        path = self.stage / 'draft-context.json'
+        context = media.read_json(path)
+
+        def bind(files=None):
+            fit = self.motion_fit(context, files)
+            if fit and fit != context.get('motion_fit'):
+                context['motion_fit'] = fit
+            elif not fit and 'motion_fit' in context:
+                del context['motion_fit']
+            else:
+                return
+            atomic_json(path, context)
+
+        if not self.request.get('motion_models'):
+            return bind()
+        with job_metrics.timed(self.root, 'motion'):
+            inputs = motion_cache.identity(self.timeline['source_sha256'], context['candidates'], self.count)
+            files = self.ready_motion(inputs)
+            if files:
+                job_metrics.record(self.root, motion_reused=1)
+            else:
+                bind()  # An interrupted analysis must not leave a stale draft binding.
+                files = self.analyze_motion(source, inputs)
+            bind(files)
+
+    def analyze_motion(self, source, inputs):
+        folder = self.root / 'motion'
+        stamp = self.root / 'motion-ready.json'
+        cache = Path(self.request['resources']).parent / 'motion-cache' if self.request.get('local_batch') else None
         stamp.unlink(missing_ok=True)
         self.progress("motion_analysis", 0, self.count)
         # Keep ONNX/OpenCV's native thread pools out of the persistent worker and its pipe watcher.
@@ -898,6 +931,7 @@ Blender 启动只能用后台前缀 {quote(self.blender_command())}，追加 -b 
             elif cache:
                 motion_cache.publish(cache, folder, inputs)
         atomic_json(stamp, dict(inputs=inputs, files=files))
+        return files
 
     def resume_request(self):
         work = self.root.parent

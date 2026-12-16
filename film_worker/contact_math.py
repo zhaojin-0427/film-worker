@@ -110,6 +110,25 @@ def contacts(shapes, pose, margin=0.0, pairs=PAIRS):
     return result
 
 
+def clear_poses(shapes, poses, margin, pairs):
+    """Batch the same separating-axis queries for alternative grip swivels."""
+    valid = np.ones(len(poses), dtype=bool)
+    bounds = {}
+    for i in {k for pair in pairs for k in pair}:
+        v = _points(poses[:, i], shapes[i].vertices)
+        bounds[i] = v.min(axis=1), v.max(axis=1)
+    for i, j in pairs:
+        low, high = bounds[i]
+        lo, hi = bounds[j]
+        possible = valid & ~((low > hi + margin) | (lo > high + margin)).any(axis=1)
+        if possible.any():
+            depth = _separation(shapes, poses[possible], i, j)[0].min(axis=1)
+            valid[possible] = depth <= -margin
+            if not valid.any():
+                break
+    return valid
+
+
 def _rotations(vectors):
     angle = np.linalg.norm(vectors, axis=-1, keepdims=True)
     x, y, z = np.moveaxis(vectors / np.maximum(angle, 1e-12), -1, 0)

@@ -93,6 +93,63 @@ class MotionContextTest(unittest.TestCase):
                 self.assertEqual(poses[n][0][0], 2)
                 self.assertIn('right_wrist', poses[n][0][1])
 
+    def test_shoulders_and_wrists_keep_actor_side_and_only_confident_direct_measurements(self):
+        rows = []
+        for n in range(1, 101):
+            y = min(125, 25 + 3 * abs(n - 44))
+            joints = dict(left_shoulder=joint(185), left_wrist=joint(215, y=y),
+                          right_shoulder=joint(130), right_wrist=joint(110, y=y))
+            weak = dict(id=7, joints=dict(left_shoulder=joint(33), left_wrist=joint(42, y=5, source='flow'),
+                                          right_shoulder=joint(22), right_wrist=joint(9, y=6, confidence=.59)))
+            rows.append(dict(frame=n, people=[weak, dict(id=9, joints=joints)]))
+        self.tracks(rows)
+        for visible in (None, range(1, 101)):
+            context = json.loads(visual_plan.motion_context(self.worker, visible))
+            self.assertEqual(context['observations'], [[44, '腕高于肩', 9, 'LR']])
+            self.assertEqual(dict(context['poses'])[44][0][0], 9)
+
+    def test_nearby_hands_keep_local_minimum_and_surrounding_sides_without_asserting_ownership(self):
+        rows = []
+        for n in range(1, 101):
+            distance = min(40, abs(45 - n) * 5 + 1)
+            a = dict(id=2, joints=dict(left_wrist=joint(100), right_wrist=joint(100 - min(40, abs(20 - n) * 5 + 1))))
+            b = dict(id=3, joints=dict(left_wrist=joint(290), right_wrist=joint(100 + distance)))
+            rows.append(dict(frame=n, people=[a, b]))
+        self.tracks(rows)
+        context = json.loads(visual_plan.motion_context(self.worker, range(1, 101)))
+        self.assertEqual(context['observations'], [[20, '腕近', 2, 'L', 2, 'R'], [45, '腕近', 2, 'L', 3, 'R']])
+        poses = dict(context['poses'])
+        for n in (42, 45, 48):
+            self.assertEqual({key for key, _ in poses[n]}, {2, 3})
+            for _, points in poses[n]:
+                self.assertEqual(set(points), {'left_wrist', 'right_wrist'})
+
+    def test_inversion_and_possible_landing_stop_at_ambiguity_cut_or_omission(self):
+        rows = []
+        for n in range(1, 81):
+            inverted = 30 <= n <= 34
+            joints = dict(left_shoulder=joint(140, y=130 if inverted else 40),
+                          left_hip=joint(100, y=45 if inverted else 100),
+                          left_ankle=joint(80, y=15 if inverted else 165))
+            rows.append(dict(frame=n, people=[dict(id=4, joints=joints)]))
+        self.tracks(rows)
+        context = json.loads(visual_plan.motion_context(self.worker, range(1, 81)))
+        self.assertEqual(context['observations'], [[29, '核对支撑', 4], [30, '髋高于肩', 4], [35, '核对落地', 4]])
+        for cuts, visible, ambiguous in (([35], None, False), ([], [*range(1, 35), 36, 37], False), ([], None, True)):
+            rows[34]['people'][0]['ambiguous'] = ambiguous
+            self.tracks(rows, cuts=cuts)
+            context = json.loads(visual_plan.motion_context(self.worker, visible))
+            self.assertNotIn('核对落地', [cue[1] for cue in context['observations']])
+
+    def test_border_motion_and_clipping_use_visible_measured_frames_only(self):
+        rows = [dict(frame=n, people=[actor(5, 20, box=[0, 20, 145, 180]),
+                                      actor(6, 250, box=[148, 0, 320, 120], ambiguous=True)],
+                     camera_shift=[7, -2] if n != 5 else None, shot=1 if n < 7 else 2) for n in range(1, 9)]
+        self.tracks(rows, cuts=[1, 4])
+        context = json.loads(visual_plan.motion_context(self.worker, [1, 2, 4, 5, 6, 7, 8]))
+        self.assertEqual(context['border_shift'], [[1, 2, 7, -2], [5, 6, 7, -2], [7, 8, 7, -2]])
+        self.assertEqual(context['observations'], [[1, '框贴边', 5, '左下']])
+
     def test_absent_report_and_only_dense_alignment_risks(self):
         self.assertEqual(json.loads(visual_plan.motion_context(self.worker, [1, 2]))['poses'], [])
         media.write_json(self.motion / 'alignment.json', dict(source_sha256='clip', risk_frames=list(range(1, 91))))
