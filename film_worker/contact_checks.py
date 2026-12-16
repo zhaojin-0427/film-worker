@@ -355,6 +355,8 @@ def solve(scene, plan, cast, joints, cameras, timeline, *, motion=None):
             if motion:
                 from support_pair_clear import clear_pair
                 from support_pair_foot import ground_pair
+                from support_pair_lift import fit_pair_lift
+                from support_pair_stride import fit_pair_stride
                 from support_pair_touch import bridge_approach, fit_pair_touch
                 from support_tension import fit_tension
 
@@ -374,6 +376,8 @@ def solve(scene, plan, cast, joints, cameras, timeline, *, motion=None):
                 fit_pair('approach', bridge_approach)
                 fit_pair('pair_touch', fit_pair_touch)
                 fit_pair('inferred_pull', fit_tension)
+                fit_pair('pair_lift', fit_pair_lift)
+                fit_pair('pair_stride', fit_pair_stride)
         if motion:
             # Complete the foot transfer after the shin collision pass has
             # tapered out and the final upper-body poses have been sampled.

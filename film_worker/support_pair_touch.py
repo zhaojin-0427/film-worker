@@ -253,7 +253,7 @@ def rollback(saved):
     saved.clear()
 
 
-def _verify(motion, scene, joints, first, last, end, a, b, j=None, cap=None, target=None):
+def _verify(motion, scene, joints, first, last, end, a, b, j=None, cap=None, target=None, *, lower_from=None):
     from contact_cast import _contacts
     from contact_solver import _pose
     from support_handoff import _world
@@ -267,15 +267,19 @@ def _verify(motion, scene, joints, first, last, end, a, b, j=None, cap=None, tar
         for c in (a, b):
             shapes, scale = motion.geometry[c]
             pose = poses[c]
-            upper = _world(shapes, pose, range(4, len(TAGS)))
-            if (upper[1][:, 2].min() < motion.links[c].ground['z'] + .015 * scale
+            # A root height key moves the legs as well, starting in the preceding interval.
+            lowered = c == b and lower_from is not None and tick > (lower_from - 1) * 12
+            body = _world(shapes, pose, range(0 if lowered else 4, len(TAGS)))
+            floor = motion.links[c].ground['z']
+            if (body[1][-6:, 2].min() < floor + .015 * scale
+                    or lowered and body[1][:4, 2].min() < floor
                     or contacts(shapes, pose, .0001 * scale, _UPPER)):
                 return False
             for name, other in poses.items():
                 if name == c:
                     continue
                 world = _world(motion.geometry[name][0], other, range(len(TAGS)))
-                if next(_contacts({c: upper, name: world}), None):
+                if next(_contacts({c: body, name: world}), None):
                     return False
         if (target is not None and tick <= last * 12 and
                 _gap(cap, poses[a][j + 1], target, 'shoulder') > .035 * motion.geometry[a][1]):

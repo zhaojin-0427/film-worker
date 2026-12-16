@@ -106,57 +106,94 @@ def _improves(before, after, scale):
             and new[2] < old[2] and np.max(after[:, 0]) <= .32 and np.max(after[:, 2]) <= .4 * scale)
 
 
-def _path(matrices, signals, switch, poses, geometry, tips, j, k):
+def _torsos(a, b, signal, m, j, k, low, height):
+    shoulder, elbow, wrist, seen = signal
+    arm = wrist - elbow
+    length, sign = np.linalg.norm(arm), np.sign(arm[0])
+    # Carry the forward lean through the pull, then let the rising
+    # partner turn away while its far elbow takes up the load.
+    projected = _pixels(m, a[j, :3, 3])
+    phase = np.clip(sign * (shoulder[0] - projected[0]) / (.5 * length), 0., 1.)
+    rise = np.clip((b[8, 2, 3] - low) / height, 0., 1.)
+    x = _lean(a, j, b[k, :3, 3], .20 + .115 * phase - .025 * rise)
+    y = _lean(b, k, a[j, :3, 3], .29 * (1. - rise))
+    y = _lean(y, 10 - k, a[j, :3, 3], .14 * rise)
+    if seen is not None:
+        # When the incoming elbow is too far from the lead, allow both
+        # torsos to cover the remaining distance instead of stretching.
+        offset = (_pixels(m, y[11-k, :3, 3])[0] - seen[0]) * sign
+        bend = np.clip(offset / length, 0., .65)
+        y = _lean(y, 10 - k, a[j, :3, 3], .18 * bend)
+        x = _lean(x, j, y[10 - k, :3, 3], .078 * bend)
+    return x, y
+
+
+def _rise(poses):
+    low = min(p[1][8, 2, 3] for p in poses.values())
+    return low, poses[max(poses)][1][8, 2, 3] - low
+
+
+def _still(f, poses, matrices, signals, holds):
+    # The wrist tracker can drift on identical images. Check the supporting
+    # poses and shoulder pivots independently of the arms we are solving.
+    if (f not in holds or f - 1 not in signals or (signals[f][3] is None) != (signals[f - 1][3] is None)
+            or not np.allclose(matrices[f], matrices[f - 1], atol=.001, rtol=0)):
+        return False
+    for p, q in zip(poses[f], poses[f - 1]):
+        if (not np.allclose(p[[0, 1, 2, 3, 8, 9]], q[[0, 1, 2, 3, 8, 9]], atol=1e-5, rtol=0)
+                or not np.allclose(p[[4, 6], :3, 3], q[[4, 6], :3, 3], atol=1e-5, rtol=0)):
+            return False
+    return True
+
+
+def _path(matrices, signals, switch, poses, geometry, tips, j, k, holds):
     lead, back, sleeve = tips
-    first, last = min(signals), max(signals)
+    first = min(signals)
     prev, other = poses[first - 1]
     akeys, bkeys, residuals = {}, {}, []
-    low = min(p[1][8, 2, 3] for p in poses.values())
-    height = poses[last][1][8, 2, 3] - low
-    for f, (shoulder, elbow, wrist, seen) in signals.items():
+    low, height = _rise(poses)
+    if height < .10 * geometry[1][1]:
+        return
+    for f, (_, elbow, wrist, seen) in signals.items():
         m = matrices[f]
         a, b = poses[f]
-        arm = wrist - elbow
-        length = np.linalg.norm(arm)
-        sign = np.sign(arm[0])
-        # The tracked joint ends at the wrist. The grasp lies beyond it,
-        # first on top of a contour, then lifting the opposite sleeve.
-        palm = wrist + .36 * arm + [0., .14 * length if f < switch else -.20 * length]
-        # Carry the forward lean through the pull, then let the rising
-        # partner turn away while its far elbow takes up the load.
-        projected = _pixels(m, a[j, :3, 3])
-        phase = np.clip(sign * (shoulder[0] - projected[0]) / (.5 * length), 0., 1.)
-        rise = np.clip((b[8, 2, 3] - low) / height, 0., 1.)
-        x = _lean(a, j, b[k, :3, 3], .20 + .115 * phase - .025 * rise)
-        y = _lean(b, k, a[j, :3, 3], .29 * (1. - rise))
-        y = _lean(y, 10 - k, a[j, :3, 3], .14 * rise)
-        x = _follow(x, j, lead, prev, geometry[0], m, np.stack((elbow, palm)),
-                    (.28 * length, .105 * length), (y, geometry[1][0]))
-        if x is None:
-            return
-        point = _chain(x, j, lead)[-1]
-        hand = _pixels(m, point)
-        goals = _behind(_pixels(m, y[k, :3, 3]), hand, length, sign)
-        base = _pixels(m, _chain(y, k, back)[1:])
-        base += np.array([[0., .28], [-.27 * sign, .51]]) * length
-        mix = np.clip((f - switch + 1) / 3., 0., 1.)
-        goals += mix * (base - goals)
-        y = _follow(y, k, back, other, geometry[1], m, goals, (.155 * length, .174 * length),
-                    (x, geometry[0][0]), (hand, point, length) if f < switch else None)
-        if y is None:
-            return
-        # Anticipate the visible elbow by a short motion from the authored pose.
-        blend = np.clip(1. - (switch - f) / 4., 0., 1.)
-        if blend:
-            base = _pixels(m, _chain(y, 10 - k, sleeve)[1:])
-            goals = np.stack((signals[switch][3] if seen is None else seen, hand))
-            goals = base + blend * (goals - base)
-            if seen is not None:
-                goals[1] -= .13 * arm
-            y = _follow(y, 10 - k, sleeve, other, geometry[1], m, goals, (.115 * length, .10 * length),
-                        (x, geometry[0][0]), (hand, point, length) if seen is not None else None)
+        if _still(f, poses, matrices, signals, holds):
+            x, y = prev, other
+        else:
+            arm = wrist - elbow
+            length = np.linalg.norm(arm)
+            sign = np.sign(arm[0])
+            # The tracked joint ends at the wrist. The grasp lies beyond it,
+            # first on top of a contour, then lifting the opposite sleeve.
+            palm = wrist + .36 * arm + [0., .14 * length if f < switch else -.20 * length]
+            x, y = _torsos(a, b, signals[f], m, j, k, low, height)
+            x = _follow(x, j, lead, prev, geometry[0], m, np.stack((elbow, palm)),
+                        (.28 * length, .105 * length), (y, geometry[1][0]))
+            if x is None:
+                return
+            point = _chain(x, j, lead)[-1]
+            hand = _pixels(m, point)
+            goals = _behind(_pixels(m, y[k, :3, 3]), hand, length, sign)
+            base = _pixels(m, _chain(y, k, back)[1:])
+            base += np.array([[0., .28], [-.27 * sign, .51]]) * length
+            mix = np.clip((f - switch + 1) / 3., 0., 1.)
+            goals += mix * (base - goals)
+            y = _follow(y, k, back, other, geometry[1], m, goals, (.155 * length, .174 * length),
+                        (x, geometry[0][0]), (hand, point, length) if f < switch else None)
             if y is None:
                 return
+            # Anticipate the visible elbow by a short motion from the authored pose.
+            blend = np.clip(1. - (switch - f) / 4., 0., 1.)
+            if blend:
+                base = _pixels(m, _chain(y, 10 - k, sleeve)[1:])
+                goals = np.stack((signals[switch][3] if seen is None else seen, hand))
+                goals = base + blend * (goals - base)
+                if seen is not None:
+                    goals[1] -= .13 * arm
+                y = _follow(y, 10 - k, sleeve, other, geometry[1], m, goals, (.115 * length, .10 * length),
+                            (x, geometry[0][0]), (hand, point, length) if seen is not None else None)
+                if y is None:
+                    return
         side, end = (k, back) if seen is None else (10 - k, sleeve)
         residuals.append([_residual(left, right, j, side, lead, end, m, signals[f])
                           for left, right in ((a, b), (x, y))])
@@ -166,7 +203,7 @@ def _path(matrices, signals, switch, poses, geometry, tips, j, k):
         return akeys, bkeys
 
 
-def _solve(motion, scene, shot, objects, joints, row, switch, signals):
+def _solve(motion, scene, shot, objects, joints, row, switch, signals, planted):
     from contact_solver import _pose
 
     a, b = row['actor'], row['target']
@@ -190,16 +227,48 @@ def _solve(motion, scene, shot, objects, joints, row, switch, signals):
     if poses[shot['end']][1][8, 2, 3] - poses[min(signals)][1][8, 2, 3] < .15 * motion.geometry[b][1]:
         return
     tips = cap[0], _cap(joints[b][TAGS[k + 1]])[0], _cap(joints[b][TAGS[11 - k]])[0]
-    path = _path(matrices, signals, switch, poses, (motion.geometry[a], motion.geometry[b]), tips, j, k)
-    if not path:
-        return
+    from support_headroom import offsets
+
+    # The projected crown only depends on the torso. Set the root height
+    # before solving the three arm chains so they meet in the same pose.
+    low, height = _rise(poses)
+    guides = {f: _torsos(*poses[f], signals[f], matrices[f], j, k, low, height)[1]
+              for f in range(switch, shot['end'] + 1)}
+    drops = offsets(motion, objects[b], b, guides, switch, planted)
+    holds = {r['frame'] for r in motion.shot_rows if r.get('repeat_previous')}
+    geometry = motion.geometry[a], motion.geometry[b]
+    for changes in (drops, {}) if drops else ({},):
+        trial = poses.copy()
+        for f, amount in changes.items():
+            p, q = poses[f]
+            trial[f] = p, q.copy()
+            trial[f][1][:, 2, 3] -= amount
+        path = _path(matrices, signals, switch, trial, geometry, tips, j, k, holds)
+        if path and _apply(motion, scene, shot, objects[b], joints, a, b, j, k, path, changes):
+            return True
+
+
+def _apply(motion, scene, shot, root, joints, a, b, j, k, path, drops):
+    from support_handoff import _curves
+
     saved = {}
     try:
+        if drops:
+            curve = next(c for c in _curves(root) if c.data_path == 'location' and c.array_index == 2)
+            frames = range(min(drops) - 1, shot['end'] + 1)
+            values = {f: curve.evaluate(f) - drops.get(f, 0.) for f in frames}
+            saved[curve] = frames, {p.co.x: p.co.y for p in curve.keyframe_points if p.co.x in frames}
+            for f, v in values.items():
+                curve.keyframe_points.insert(f, v, options={'FAST'}).interpolation = 'LINEAR'
+            curve.update()
         for c, arms, keys in ((a, (j,), path[0]), (b, (k, 10 - k), path[1])):
             channels = [(8, None)] + [pair for i in arms for pair in ((i, 8), (i + 1, i))]
             if not _write(scene, shot, joints[c], keys, channels, saved):
                 return
-        if _verify(motion, scene, joints, min(signals), max(signals), shot['end'], a, b):
+        if _verify(motion, scene, joints, min(path[0]), max(path[0]), shot['end'], a, b,
+                   lower_from=min(drops, default=None)):
+            if drops:
+                motion.changes[root.name]['headroom'] = sorted(drops)
             saved.clear()
             return True
     finally:
@@ -215,7 +284,7 @@ def fit_tension(motion, scene, shot, objects, joints, planted):
     try:
         for row in shot.get('reaches', ()):
             result = evidence(motion, shot, row)
-            if result and _solve(motion, scene, shot, objects, joints, row, *result):
+            if result and _solve(motion, scene, shot, objects, joints, row, *result, planted):
                 for c in (row['actor'], row['target']):
                     changed[objects[c].name] = sorted(result[1])
         return changed
