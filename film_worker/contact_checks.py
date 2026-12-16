@@ -352,11 +352,28 @@ def solve(scene, plan, cast, joints, cameras, timeline, *, motion=None):
         touched, extended = {}, set()
         if reaches:
             from support_reach import fit_declared
+            if motion:
+                from support_pair_clear import clear_pair
+                from support_pair_foot import ground_pair
+                from support_pair_touch import bridge_approach, fit_pair_touch
+                from support_tension import fit_tension
+
+                def fit_pair(key, solver):
+                    for name, frames in solver(motion, scene, shot, objects, joints[start], planted).items():
+                        motion.changes[name][key] = frames
+                        extended.add(name)
+
+                # Fix the stance before computing the shoulder's reachable volume.
+                fit_pair('pair_clear', clear_pair)
+                fit_pair('pair_foot', ground_pair)
             touched = fit_declared(scene, shot, objects, joints[start], motion)
             if motion:
                 for name, frames in touched.items():
                     motion.changes[name]['touch'] = frames
-                extended = motion.finish_reach(scene, shot, objects, joints[start])
+                extended.update(motion.finish_reach(scene, shot, objects, joints[start]))
+                fit_pair('approach', bridge_approach)
+                fit_pair('pair_touch', fit_pair_touch)
+                fit_pair('inferred_pull', fit_tension)
         if motion:
             # Complete the foot transfer after the shin collision pass has
             # tapered out and the final upper-body poses have been sampled.

@@ -153,7 +153,7 @@ def job_request(source, root, config, tools, plan, versions):
     if not models:
         raise ValueError("请指定动作模型目录（--models），本地批量制作需要姿态分析")
     # The inference loader verifies these exact weight digests regardless of installation path.
-    key = object_hash([sha, profile, review, plan["backend"], MODELS, "local-11-v10", PALETTE_VERSION,
+    key = object_hash([sha, profile, review, plan["backend"], MODELS, "local-11-v11", PALETTE_VERSION,
                        contact_checks.VERSION])
     order = dict(kind="prepare", job_id=key, target_version=1, artifacts=[dict(
         role="source_video", media_type=kind, sha256=sha, size_bytes=source.stat().st_size)])
