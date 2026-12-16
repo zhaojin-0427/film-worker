@@ -62,7 +62,7 @@ class FirstPassObservationsTest(unittest.TestCase):
         self.assertIn(visual_plan.SOURCE_ACTIONS, prompt)
         self.assertRegex(prompt, r'anchor=0(?![.\d])')
         for cue in ('Rz·Ry·Rx', '脚底根→腰→颈→头顶', 'rot·torso·head', '掌在头哪侧', '自身L/R',
-                    '画面投影', '头顶触地与松手', '原片重复画格'):
+                    '画面投影', '头顶触地与松手', '肘腕高差', '原片重复画格'):
             self.assertIn(cue, visual_plan.SOURCE_ACTIONS)
         context = json.loads(prompt.split(visual_plan.SOURCE_MEASUREMENTS)[1])
         self.assertEqual(context['holds'], [[2, 4], [6, 8]])

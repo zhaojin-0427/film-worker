@@ -57,6 +57,21 @@ class BalanceEvidenceTests(unittest.TestCase):
         self.assertEqual((result.j, result.release), (4, 111))
         self.assertEqual(result.closing['left_wrist'], (780, 1098))
 
+    def test_free_arm_needs_consistent_shoulders_and_elbows_and_at_least_one_direct_wrist(self):
+        rows = sample()
+        arm = dict(left_shoulder=(422, 461), left_elbow=(339, 429), left_wrist=(266, 393))
+        for row in rows[8:10]:
+            row['people'][0]['joints'].update(person(21, arm)['joints'])
+        del rows[8]['people'][0]['joints']['left_wrist']
+        self.assertEqual(evidence(rows, SIZE, 24).free_arm, tuple(arm.values()))
+        for i, joint, change in ((8, 'left_elbow', dict(x=378)), (8, 'left_elbow', dict(y=498)),
+                                 (9, 'left_wrist', dict(source='flow')), (9, 'left_wrist', dict(y=459)),
+                                 (9, 'left_shoulder', dict(confidence=.39))):
+            with self.subTest(joint=joint, change=change):
+                invalid = deepcopy(rows)
+                invalid[i]['people'][0]['joints'][joint].update(change)
+                self.assertIsNone(evidence(invalid, SIZE, 24).free_arm)
+
     def test_require_supported_body_and_direct_joints_in_all_three_phases(self):
         for i, name, change in ((0, 'right_hip', dict(x=529)), (1, 'right_ankle', dict(y=404)),
                                 (1, 'left_ankle', dict(source='flow')), (2, 'right_wrist', dict(x=634)),

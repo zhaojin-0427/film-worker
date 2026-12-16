@@ -15,6 +15,7 @@ class Evidence:
     opening: dict[str, tuple[float, float]]
     closing: dict[str, tuple[float, float]]
     release: int
+    free_arm: tuple | None = None
 
 
 def _direct(person):
@@ -118,6 +119,31 @@ def _changed(before, after, size, wrist):
     return difference[region].mean() > max(8., 1.2 * difference.mean())
 
 
+def _free_arm(people, j, size):
+    """Read a raised free arm only from the two identified, grounded poses."""
+    h = size[1]
+    chains = []
+    for person in people:
+        shoulder, elbow, wrist = (_observed(person, key, size, c)
+                                  for key, c in zip(CHAINS[10 - j], (.45, .50, .48)))
+        plant = _observed(person, CHAINS[j][0], size, .42)
+        if not shoulder or not elbow or not plant:
+            return
+        side = math.copysign(1, shoulder[0] - plant[0])
+        if (not .08 * h < side * (shoulder[0] - plant[0]) < .34 * h
+                or not .07 * h < side * (elbow[0] - shoulder[0]) < .22 * h
+                or not .025 * h < shoulder[1] - elbow[1] < .18 * h
+                or wrist and (not .04 * h < side * (wrist[0] - elbow[0]) < .20 * h
+                              or not .02 * h < elbow[1] - wrist[1] < .16 * h)):
+            return
+        chains.append((shoulder, elbow, wrist))
+    a, b = chains
+    if any(math.dist(x, y) > .045 * h for x, y in zip(a, b) if x and y):
+        return
+    if a[2] or b[2]:
+        return b if b[2] else a
+
+
 def evidence(rows, size, fps) -> Evidence | None:
     """Return direct pixel samples at the first frame and immediately before release."""
     if (len(rows) < 8 or not math.isfinite(fps) or fps <= 0 or not .25 <= len(rows) / fps <= 1.2
@@ -177,4 +203,5 @@ def evidence(rows, size, fps) -> Evidence | None:
             or not _changed(rows[last], rows[last + 1], size, closing[wrist])
             or not all(_lift(r, size, j, closing, final) for r in rows[last + 1:last + 3])):
         return
-    return Evidence(j, opening, closing, rows[last + 1]['frame'])
+    arm = _free_arm((plants[last - 1], plants[last]), j, size)
+    return Evidence(j, opening, closing, rows[last + 1]['frame'], arm)

@@ -1,5 +1,6 @@
 """Rigid pitch correction and the foot-to-hand-to-head support sequence."""
 import unittest
+from dataclasses import replace
 from importlib.util import find_spec
 from itertools import product
 from types import SimpleNamespace
@@ -203,3 +204,28 @@ class BalanceTests(unittest.TestCase):
                 original = np.stack(list(poses.values()))
                 self.assertTrue(balance._solve(*args) is None, reason)
                 np.testing.assert_array_equal(list(poses.values()), original)
+
+    def test_free_arm_follows_raised_wrist_without_moving_other_joints_or_release(self):
+        for j in (4, 6):
+            args = sequence(j)
+            keys = balance._solve(*args)
+            _, matrices, support, geometry, floor, _, ref, _, h = args
+            k = 10 - j
+            sign = 1 if k == 6 else -1
+            angles = np.zeros((8, 3))
+            angles[k, 1] = -sign * np.radians(34)
+            pose = balance.moved(keys[13], angles)[0]
+            keys.update(dict.fromkeys((13, 14, 15), pose))
+            image = balance._pixels(matrices[13], balance._chain(pose, k, ref))
+            self.assertGreater(image[2, 1], image[1, 1])
+            self.assertFalse(balance._spread(keys, matrices, support, geometry, floor, ref, h))
+            arm = image[0] + np.array([[0, 0], [sign * 55, -20], [sign * 145, -52]])
+            support = replace(support, free_arm=tuple(map(tuple, arm)))
+            changed = balance._spread(keys, matrices, support, geometry, floor, ref, h)
+            self.assertEqual(list(changed), [13, 14, 15])
+            for f, trial in changed.items():
+                projection = balance._pixels(matrices[f], balance._chain(trial, k, ref))
+                np.testing.assert_allclose(projection, arm, atol=5)
+                np.testing.assert_array_equal(trial[:k], pose[:k])
+                np.testing.assert_array_equal(trial[k + 2:], pose[k + 2:])
+                self.assertFalse(balance.contacts(geometry[0], trial))

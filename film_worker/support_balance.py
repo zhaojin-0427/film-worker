@@ -4,12 +4,14 @@ import numpy as np
 if __package__:
     from .contact_math import TAGS, _rotations, clear_poses, contacts, moved
     from .motion_fit import CHAINS, _camera, _chain, _pixels, _projection, _same_view
+    from .motion_limb_fit import fit_limb
     from .support_balance_evidence import evidence
     from .support_cartwheel import _bend, _low
     from .support_inversion import _anchor, _plant
 else:
     from contact_math import TAGS, _rotations, clear_poses, contacts, moved
     from motion_fit import CHAINS, _camera, _chain, _pixels, _projection, _same_view
+    from motion_limb_fit import fit_limb
     from support_balance_evidence import evidence
     from support_cartwheel import _bend, _low
     from support_inversion import _anchor, _plant
@@ -147,6 +149,39 @@ def _solve(poses, matrices, support, geometry, floor, tips, ref, center, height)
     return keys
 
 
+def _spread(keys, matrices, support, geometry, floor, ref, height):
+    """Retain the shoulder-relative sweep of the unloaded arm during the head plant."""
+    if not support.free_arm:
+        return {}
+    shapes, scale = geometry
+    j = 10 - support.j
+    shoulder, elbow, wrist = np.asarray(support.free_arm)
+    offsets = np.array([elbow, wrist]) - shoulder
+    changes = {}
+    for f, pose in keys.items():
+        if f >= support.release:
+            break
+        gap = _low(pose, shapes, floor)[9] / scale
+        if gap > .12:
+            continue
+        matrix = matrices[f]
+        chain = _chain(pose, j, ref)
+        image = _pixels(matrix, chain)
+        if (not np.isfinite(image).all() or (image[2, 0] - image[0, 0]) * offsets[1, 0] <= 0
+                or image[2, 1] <= image[1, 1] or np.linalg.norm(image[0] - shoulder) > .16 * height):
+            continue
+        target = image[0] + offsets
+        angles = np.zeros((8, 3))
+        angles[j:j + 2] = fit_limb(*chain, *target, matrix, limit_deg=55.)
+        trial = moved(pose, angles)[0]
+        actual = _pixels(matrix, _chain(trial, j, ref))[1:]
+        if (actual[1, 1] < actual[0, 1] and np.linalg.norm(actual - target, axis=1).max() < .06 * height
+                and _low(trial, shapes, floor)[j:j + 2].min() > .10 * scale
+                and not contacts(shapes, trial, .001 * scale)):
+            changes[f] = trial
+    return changes
+
+
 def _candidate(motion, shot, objects, joints, fixed, planted):
     """Restrict the recovery to one independently movable lateral-to-inverted track."""
     if shot.get('reaches') or shot.get('handoffs') or shot['end'] - shot['start'] + 1 < 8:
@@ -207,9 +242,17 @@ def fit_balance(motion, scene, shot, objects, joints, camera, planted, fixed=())
         j = support.j
         tips = {k: _tip(parts[TAGS[k + 1]]) for k in (j, j - 4)}
         keys = _solve(poses, matrices, support, motion.geometry[a], floor, tips, refs[j], center, height)
-        if keys and bake(scene, shot, joints, a, motion.geometry, root, floor, keys, axes, support=support):
-            motion.changes[root.name]['balance_' + TAGS[j][-1]] = list(keys)
-            return {root.name}
-        return set()
+        if not keys:
+            return set()
+        spread = _spread(keys, matrices, support, motion.geometry[a], floor, refs[10 - j], height)
+        # A secondary arm sweep may collide between two clear poses. Preserve
+        # the load-bearing solution if the optional sweep has to be discarded.
+        args = scene, shot, joints, a, motion.geometry, root, floor
+        if spread and bake(*args, keys | spread, axes, support=support):
+            motion.changes[root.name]['spread_' + TAGS[10 - j][-1]] = list(spread)
+        elif not bake(*args, keys, axes, support=support):
+            return set()
+        motion.changes[root.name]['balance_' + TAGS[j][-1]] = list(keys)
+        return {root.name}
     finally:
         scene.frame_set(original, subframe=sub)
