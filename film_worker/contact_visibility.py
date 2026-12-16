@@ -24,6 +24,14 @@ def _samples(report):
         for frame, gap in enumerate(grip['after_m'], grip['start']):
             if gap > contact_checks.MAX_HANDOFF_GAP_M:
                 frames[frame].append((grip['actor'], 'handoff', 'forearm.' + grip['side'], grip['object'], gap))
+    for reach in report.get('reaches', []):
+        # L3 has no separate shoulder or wrist mesh. Use the same proximal
+        # or distal arm segment as the surface measurement in support_reach.
+        segment = 'upper_arm.' if reach['part'] in ('shoulder', 'upper_arm') else 'forearm.'
+        target = reach['target'] + ' · ' + segment + reach['target_side']
+        for frame, gap in enumerate(reach['after_m'], reach['start']):
+            if gap > contact_checks.MAX_REACH_GAP_M:
+                frames[frame].append((reach['actor'], 'reach', 'forearm.' + reach['side'], target, gap))
     return frames
 
 
@@ -87,9 +95,10 @@ def _status(bounds, actor, kind, a, b):
     if bounds is None:
         return 'unknown'
     left = bounds(actor, a)
-    if kind == 'handoff':
-        # Either end alone can expose a missing prop or detached hand.
-        right = bounds(None, b)
+    if kind in ('handoff', 'reach'):
+        # Either endpoint can reveal a detached hand. Unlike a penetration,
+        # a large gap often has two disjoint projected bounding boxes.
+        right = bounds(None if kind == 'handoff' else actor, b)
         possible = left or right
     elif kind == 'support' and (b == 'ground' or b.startswith('solid:')):
         # The ground is a plane. A local solid can be offset from its mesh or

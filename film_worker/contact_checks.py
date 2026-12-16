@@ -10,6 +10,8 @@ REVIEW_MOVIE = '首版自检对比.mp4'
 REPORT = 'contacts.json'
 KINDS = ('body', 'support')
 MAX_HANDOFF_GAP_M = .03
+MAX_REACH_GAP_M = .06
+REACH_PARTS = {'shoulder': '肩', 'upper_arm': '上臂', 'forearm': '前臂', 'wrist': '腕'}
 
 
 def checksum(path):
@@ -25,13 +27,8 @@ def held_sides(items):
     return items
 
 
-def handoff_ranges(shot, definitions):
-    """A free prop may change hands, with up to two simultaneous contact points."""
-    entries = shot.get('handoffs', [])
-    if not isinstance(entries, list):
-        raise ValueError('handoffs 必须是分时持物数组')
-    if not entries:
-        return []
+def _prop_links(shot, definitions):
+    """Hands reserved by permanent attachments or explicit grips in this shot."""
     support = shot.get('support')
     if support is not None and not isinstance(support, dict):
         raise ValueError('support 必须按本镜头的人物名称分组')
@@ -49,6 +46,17 @@ def handoff_ranges(shot, definitions):
         held.update(items)
         for side in items.values():
             occupied.update((owner, s) for s in ('LR' if side == 'both' else side))
+    return held, occupied, parents
+
+
+def handoff_ranges(shot, definitions):
+    """A free prop may change hands, with up to two simultaneous contact points."""
+    entries = shot.get('handoffs', [])
+    if not isinstance(entries, list):
+        raise ValueError('handoffs 必须是分时持物数组')
+    if not entries:
+        return []
+    held, occupied, parents = _prop_links(shot, definitions)
     hands, props = set(), {}
     for entry in entries:
         if not isinstance(entry, dict) or set(entry) != {'actor', 'side', 'object', 'start', 'end'}:
@@ -76,6 +84,45 @@ def handoff_ranges(shot, definitions):
     return entries
 
 
+def _valid_reach(item, names, first, last):
+    a, b = item.get('actor'), item.get('target')
+    start, end = item.get('start'), item.get('end')
+    return (all(isinstance(k, str) and k in names for k in (a, b)) and a != b
+            and all(item.get(k) in ('L', 'R') for k in ('side', 'target_side'))
+            and isinstance(item.get('part'), str) and item['part'] in REACH_PARTS
+            and type(start) is int and type(end) is int and first <= start <= end <= last)
+
+
+def reach_ranges(shot, definitions):
+    """A free hand can touch a specific part of another actor's arm."""
+    entries = shot.get('reaches', [])
+    if not isinstance(entries, list):
+        raise ValueError('reaches 应为人物接触数组')
+    if not entries:
+        return []
+    actors = {name for name in shot['tracks'] if definitions.get(name, {}).get('kind') == 'actor'}
+    _, held, _ = _prop_links(shot, definitions)
+    occupied = set()
+    for item in entries:
+        if (not isinstance(item, dict) or set(item) != {
+                'actor', 'side', 'target', 'target_side', 'part', 'start', 'end'}):
+            raise ValueError('人物接触须指定 actor、side、target、target_side、part、start、end')
+        if not _valid_reach(item, actors, shot['start'], shot['end']):
+            raise ValueError('人物接触须在本镜内，指定不同角色、各自左右侧及肩、上臂、前臂或腕')
+        start, end = item['start'], item['end']
+        hand = item['actor'], item['side']
+        if hand in held:
+            raise ValueError('人物接触不可与 held 或已挂接的道具共用同一只手')
+        if any((h['actor'], h['side']) == hand and max(h['start'], start) <= min(h['end'], end)
+               for h in shot.get('handoffs', [])):
+            raise ValueError('同一只手不可在同一帧同时交接道具和触碰人物')
+        for f in range(start, end + 1):
+            if (f, hand) in occupied:
+                raise ValueError(f'F{f} 同一只手只可指定一个接触目标')
+            occupied.add((f, hand))
+    return entries
+
+
 def _measure_handoffs(scene, entries, actors, field):
     from contact_support import _tip
     from mathutils import Vector
@@ -99,6 +146,25 @@ def _measure_handoffs(scene, entries, actors, field):
         scene.frame_set(current, subframe=subframe)
 
 
+def _gap_issues(row, peaks, before, after, limit, label, description):
+    first, last = row['start'], row['end']
+    peaks.update((first, last))
+    for field, numbers in (('before_m', before), ('after_m', after)):
+        gaps = row.get(field)
+        if (not isinstance(gaps, list) or len(gaps) != last - first + 1 or
+                not all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in gaps)):
+            raise ValueError(f'{label}距离复检不完整')
+        missed = [n for n, gap in enumerate(gaps, first) if gap > limit]
+        numbers.update(missed)
+        if field == 'after_m':
+            for _, run in groupby(enumerate(missed), lambda item: item[1] - item[0]):
+                frames = [n for _, n in run]
+                worst = max(frames, key=lambda n: gaps[n - first])
+                peaks.add(worst)
+                yield dict(start=frames[0], end=frames[-1], issue=(
+                    f"{description}，F{worst} 最大间距 {100 * gaps[worst - first]:.2f} cm"))
+
+
 def _handoff_issues(report, peaks, before, after):
     actors = {row['name']: row for row in report['actors']}
     entries = report.get('handoffs', [])
@@ -113,22 +179,33 @@ def _handoff_issues(report, peaks, before, after):
                 or type(first) is not int or type(last) is not int
                 or not actor['start'] <= first <= last <= actor['end']):
             raise ValueError('分时持物报告与镜头不符')
-        peaks.update((first, last))
-        for field, numbers in (('before_m', before), ('after_m', after)):
-            gaps = row.get(field)
-            if (not isinstance(gaps, list) or len(gaps) != last - first + 1 or
-                    not all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in gaps)):
-                raise ValueError('分时持物距离复检不完整')
-            missed = [n for n, gap in enumerate(gaps, first) if gap > MAX_HANDOFF_GAP_M]
-            numbers.update(missed)
-            if field == 'after_m':
-                for _, run in groupby(enumerate(missed), lambda item: item[1] - item[0]):
-                    frames = [n for _, n in run]
-                    worst = max(frames, key=lambda n: gaps[n - first])
-                    peaks.add(worst)
-                    yield dict(start=frames[0], end=frames[-1], issue=(
-                        f"{row['actor']} {row['side']} 手与 {row['object']} 脱离，"
-                        f"F{worst} 最大间距 {100 * gaps[worst - first]:.2f} cm"))
+        description = f"{row['actor']} {row['side']} 手与 {row['object']} 脱离"
+        yield from _gap_issues(row, peaks, before, after, MAX_HANDOFF_GAP_M, '分时持物', description)
+
+
+def _reach_issues(report, peaks, before, after):
+    entries = report.get('reaches', [])
+    if not isinstance(entries, list):
+        raise ValueError('人物接触报告格式错误')
+    if not entries:
+        return
+    # Blender root names can have numeric suffixes and include the separator.
+    # A plan ID from another shot must not substitute for either actual root.
+    shots = {a['name']: (a['start'], a['end']) for a in report['actors']}
+    occupied = set()
+    for row in entries:
+        if (not isinstance(row, dict) or not isinstance(row.get('actor'), str) or row['actor'] not in shots
+                or not _valid_reach(row, shots, *shots[row['actor']])
+                or shots[row['actor']] != shots[row['target']]):
+            raise ValueError('人物接触报告与镜头不符')
+        for frame in range(row['start'], row['end'] + 1):
+            hand = row['actor'], row['side'], frame
+            if hand in occupied:
+                raise ValueError(f'F{frame} 人物接触报告同手重复')
+            occupied.add(hand)
+        description = (f"{row['actor']} {row['side']} 手与 {row['target']} {row['target_side']} "
+                       f"{REACH_PARTS[row['part']]} 未贴合")
+        yield from _gap_issues(row, peaks, before, after, MAX_REACH_GAP_M, '人物接触', description)
 
 
 def summarize(report):
@@ -157,6 +234,7 @@ def summarize(report):
                                      f"F{worst['frame']} 最大深度 {100 * worst['penetration_m']:.2f} cm")
                             unresolved.append(dict(start=hits[0]['frame'], end=hits[-1]['frame'], issue=issue))
     unresolved.extend(_handoff_issues(report, peaks, before, after))
+    unresolved.extend(_reach_issues(report, peaks, before, after))
     report.update(focus_frames=sorted(peaks), peak_frames=sorted(critical, key=lambda n: -critical[n]), unresolved=unresolved, summary=dict(
         actors=len(report['actors']), corrected_frames=len(corrected), before_frames=len(before),
         after_frames=len(after), severe_ranges=len(unresolved)))
@@ -177,6 +255,7 @@ def solve(scene, plan, cast, joints, cameras, timeline, *, motion=None):
         scene.frame_set(start)
         objects = cast[start]
         ranges = handoff_ranges(shot, plan['objects']) if 'handoffs' in shot else []
+        reaches = reach_ranges(shot, plan['objects']) if 'reaches' in shot else []
         group, actors, planted = [], {}, {}
         options = dict(objects=objects, support=shot.get('support'))
         if motion and joints[start]:
@@ -203,6 +282,11 @@ def solve(scene, plan, cast, joints, cameras, timeline, *, motion=None):
                 objects={key: ob.name for key, ob in objects.items()}, settings=shot.get('support'),
                 body=body, support=support))
         report['actors'].extend(group)
+        if reaches:
+            from support_reach import measure
+            targets = [dict(r, actor=objects[r['actor']].name, target=objects[r['target']].name) for r in reaches]
+            measure(scene, targets, actors, 'before_m')
+            report.setdefault('reaches', []).extend(targets)
         fixed = set()
         if ranges:
             from support_handoff import solve_handoffs
@@ -258,16 +342,32 @@ def solve(scene, plan, cast, joints, cameras, timeline, *, motion=None):
                                        fixed=fixed, planted=planted, motion=motion)
             for name, change in changes.items():
                 motion.changes[name]['crossing'] = change['corrected_numbers']
+        touched, extended = {}, set()
+        if reaches:
+            from support_reach import fit_declared
+            touched = fit_declared(scene, shot, objects, joints[start], motion)
+            if motion:
+                for name, frames in touched.items():
+                    motion.changes[name]['touch'] = frames
+                extended = motion.finish_reach(scene, shot, objects, joints[start])
         for row in group:
             actor = row['name']
-            if actor not in changes:
+            if actor not in changes and actor not in touched and actor not in extended:
                 continue
             support = row['support']
-            numbers = sorted(set(support['corrected_numbers']).union(changes[actor]['corrected_numbers']))
-            support.update(cast=changes[actor], corrected_numbers=numbers, corrected_frames=len(numbers))
+            numbers = set(support['corrected_numbers'])
+            if actor in changes:
+                support['cast'] = changes[actor]
+                numbers.update(changes[actor]['corrected_numbers'])
+            if actor in touched:
+                support['touch_frames'] = touched[actor]
+                numbers.update(touched[actor])
+            support.update(corrected_numbers=sorted(numbers), corrected_frames=len(numbers))
             row['body']['after'] = audit_actor(scene, actors[actor], start, end)
             support['after'] = audit_support(scene, actors[actor], start, end, **options)
-        _record_cast(group, between(scene, actors, start, end) if changes else before, 'after')
+        _record_cast(group, between(scene, actors, start, end) if changes or touched or extended else before, 'after')
+        if reaches:
+            measure(scene, targets, actors, 'after_m')
     if motion:
         report['motion_fit'] = motion.summary()
     return camera_report(scene, report, all_actors)
@@ -329,6 +429,9 @@ def recheck(scene, path, project, timeline):
     include_cast(scene, report, actors)
     if report.get('handoffs'):
         _measure_handoffs(scene, report['handoffs'], actors, 'after_m')
+    if report.get('reaches'):
+        from support_reach import measure
+        measure(scene, report['reaches'], actors, 'after_m')
     report['verified'] = True
     return camera_report(scene, report, actors)
 
@@ -337,6 +440,8 @@ def _review_digest(report, evidence):
     # The delivered scene is rigged after review. Bind the measurements taken
     # from its unbound source to the original review, excluding later file hashes.
     payload = [evidence, report['actors'], report.get('handoffs', []), report.get('visibility')]
+    if report.get('reaches'):
+        payload.append(report['reaches'])
     return hashlib.sha256(json.dumps(payload, allow_nan=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 

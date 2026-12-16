@@ -405,11 +405,15 @@ class SourceMotion:
         from contact_solver import _geometry
         from contact_support import _links
         from mathutils import Vector
+        from motion_facing import fit_facing
         from motion_framing import framing_offsets
+        from motion_observations import reach_targets
         from support_handoff import _world, _write_prop, _schedule
 
         start, end = shot['start'], shot['end']
         self.shot_rows = self.rows[start - 1:end]
+        self.reaches = reach_targets(self.shot_rows, self.size) if len(joints) > 1 else {}
+        self.reach_pairs = {}
         self.inverted = {}
         self.framed = defaultdict(dict)
         self.geometry = {a: _geometry(parts) for a, parts in joints.items()}
@@ -419,10 +423,21 @@ class SourceMotion:
         if shot.get("handoffs"):
             from support_rise import fit_exit
             fit_exit(self, scene, shot, objects, joints, camera)
-        if not any('uv' in entry for a in joints for entry in shot['tracks'][a]):
+        uv = any('uv' in entry for a in joints for entry in shot['tracks'][a])
+        if not uv and not self.reaches:
             return
         poses, matrices, projected = self._sample(scene, self.shot_rows, joints, camera)
-        for f, group in pair_tracks(self.shot_rows, projected, *self.size).items():
+        initial = pair_tracks(self.shot_rows, projected, *self.size)
+        if self.reaches:
+            fit_facing(self, scene, shot, objects, joints, poses, matrices, projected, initial)
+            # A subsequent floor correction can move a whole person up. Keep
+            # these SAME-frame identities only for the corroborated reach.
+            for f in self.reaches:
+                self.reach_pairs[f] = {a: (key, poses[f][a][8, :3, 3].copy()) for a, key in initial[f].items()}
+            if not uv:
+                scene.frame_set(start)
+                return
+        for f, group in initial.items():
             for a, track in group.items():
                 points = projected[f][a]
                 if any(points.get(side + '_hip', (0, math.inf))[1] <
@@ -541,6 +556,8 @@ class SourceMotion:
         from contact_solver import _bake
         from contact_support import _sample
         from support_handoff import _clear, _editable, _schedule
+        from support_inversion import fit_inversion, reserve_plants
+        from support_reach import fit_reaches, reserve, touch_guides
         from support_roll import fit_roll
 
         start, end = shot['start'], shot['end']
@@ -554,6 +571,11 @@ class SourceMotion:
                     for f in self.changes[actor]['roll']:
                         projected[f][a] = _projection(matrices[f], poses[f][a], self.refs[a], self.centers[a])
             pairs = pair_tracks(self.shot_rows, projected, *self.size)
+        inverted = fit_inversion(self, scene, shot, objects, joints, poses, matrices, pairs, projected, planted)
+        turned = set()
+        if shot.get('reaches'):
+            from support_head_turn import fit_turn
+            turned = fit_turn(self, scene, shot, objects, joints, poses, matrices, projected, pairs)
         legs_only = set()
         for (f, a), (identity, before) in self.inverted.items():
             if a in pairs[f] or identity in pairs[f].values():
@@ -570,6 +592,7 @@ class SourceMotion:
             for j in CHAINS:
                 side = TAGS[j][-1]
                 if (j not in self.refs[a] or parts[TAGS[j + 1]].children or
+                        (j >= 4 and set(parts[TAGS[j]].children) != {parts[TAGS[j + 1]]}) or
                         any(any(ob.lock_rotation) or not _editable(ob) for ob in
                             (parts[TAGS[j]], parts[TAGS[j + 1]])) or
                         (j < 4 and side in links.shoes) or
@@ -581,8 +604,15 @@ class SourceMotion:
             if objects[a].name in rolling:
                 for f in self.changes[objects[a].name]['roll']:
                     occupied.setdefault(f, set()).update(((a, 4), (a, 6)))
+            if objects[a].name in inverted:
+                for j in (4, 6):
+                    for f in self.changes[objects[a].name].get('inversion_' + TAGS[j][-1], ()):
+                        occupied.setdefault(f, set()).add((a, j))
         for f, a in legs_only:
             occupied.setdefault(f, set()).update(((a, 4), (a, 6)))
+        reserve_plants(self, poses, occupied)
+        self.touch_guides = touch_guides(self, shot, poses, matrices, pairs, locked, occupied)
+        reserve(shot, occupied)
         held, radii = defaultdict(dict), {}
         for row in shot.get('handoffs', []):
             if not row.get('persistent'):
@@ -635,4 +665,25 @@ class SourceMotion:
         for a, keys in changes.items():
             if keys:
                 _bake(scene, joints[a], keys, start, end)
-        return rolling | {objects[a].name for a, keys in changes.items() if keys}
+        reached = fit_reaches(self, scene, shot, objects, joints, poses, matrices, pairs, locked, occupied, support)
+        if shot.get('reaches'):
+            from support_gesture import fit_gestures
+            reached.update(fit_gestures(self, scene, shot, objects, joints, poses, matrices, pairs,
+                                        locked, occupied, support))
+            self.extension_context = matrices, pairs, locked, occupied, support
+        return rolling | inverted | turned | reached | {objects[a].name for a, keys in changes.items() if keys}
+
+    def finish_reach(self, scene, shot, objects, joints):
+        from contact_solver import _pose
+        from support_extension import fit_extension
+
+        # The projected outline should follow the final cast. Aiming for it
+        # earlier could use the space needed to separate a different pair.
+        matrices, pairs, locked, occupied, support = self.extension_context
+        poses = {}
+        first = min(row['end'] for row in shot['reaches'])
+        for f in matrices:
+            if f >= first:
+                scene.frame_set(f)
+                poses[f] = {a: _pose(parts) for a, parts in joints.items()}
+        return fit_extension(self, scene, shot, objects, joints, poses, matrices, pairs, locked, occupied, support)

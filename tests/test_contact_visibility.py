@@ -104,6 +104,23 @@ class VisibilityTests(unittest.TestCase):
         self.assertEqual(result['examples'][0], dict(frame=1, actor='A', kind='handoff', a='forearm.L',
                                                     b='card', distance_m=.030001, status='visible'))
 
+    def test_reach_checks_both_actor_meshes_and_never_requires_screen_overlap(self):
+        target = 'B · 乙.001'
+        self.actors[target].update({'upper_arm.R': mesh(-.7), 'forearm.R': mesh(5)})
+        cases = [('L', 'shoulder'), ('R', 'upper_arm'), ('R', 'forearm'), ('L', 'wrist')]
+        reaches = [dict(actor='A', side=side, target=target, part=part, target_side='R',
+                        start=n, after_m=[.060001]) for n, (side, part) in enumerate(cases, 1)]
+        reaches += [dict(reaches[0], start=5, target_side='L'), dict(reaches[0], start=6, after_m=[.06])]
+        result = self.classify(dict(report(), reaches=reaches))
+        self.assertEqual(result['risk_frames'], [1, 2, 3, 5])
+        self.assertEqual(result['visible_frames'], [1, 2, 3])
+        self.assertEqual(result['offscreen_frames'], [4])
+        self.assertEqual(result['unknown_frames'], [5])
+        self.assertEqual(result['examples'][0], dict(frame=1, actor='A', kind='reach', a='forearm.L',
+                                                    b='B · 乙.001 · upper_arm.R', distance_m=.060001, status='visible'))
+        self.assertEqual(result['examples'][3]['b'], 'B · 乙.001 · forearm.R')
+        self.assertEqual(self.calls, [(n, 0.) for n in range(1, 6)] + [(12, .25)])
+
     def test_camera_evaluation_failure_is_local_and_original_subframe_is_restored(self):
         self.calc.side_effect = [RuntimeError('unavailable'), Shift(), Shift(-4)]
         result = self.classify(report(hit(2), hit(2), hit(4), hit(8)))

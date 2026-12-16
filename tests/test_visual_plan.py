@@ -294,6 +294,26 @@ class VisualPlanTest(unittest.TestCase):
         self.assertIn('脱手风险在 F3 至 F4', model_call.call_args_list[0].args[2])
         self.assertNotIn('F9', model_call.call_args_list[0].args[2])
 
+    def test_visible_reach_is_checked_in_the_same_read_only_review(self):
+        plan = self.paired_fixture()
+        self.worker.request['local_batch'] = True
+        plan['objects']['B'] = dict(kind='actor', palette_role='second')
+        shot = plan['shots'][0]
+        shot['tracks']['B'] = [dict(f=1)]
+        shot['reaches'] = [dict(actor='A', side='L', target='B', target_side='R', part='forearm', start=4, end=7)]
+        media.write_json(self.stage / 'contacts.json', dict(visibility=dict(risk_frames=[4, 5], offscreen_frames=[7]),
+                         focus_frames=[4, 5, 7], unresolved=[dict(start=4, end=7)]))
+        ok = dict(action='pass', notes='核对双方前臂，遮挡部分无法确认')
+        with patch.object(visual_plan, 'invoke', return_value=ok) as model_call:
+            visual_plan.refine(self.worker, 'codex-self-review', plan, '')
+        model_call.assert_called_once()
+        prompt = model_call.call_args.args[2]
+        self.assertIn('禁止改动轨道', prompt)
+        self.assertIn('F4 至 F5', prompt)
+        self.assertNotIn('F7', prompt)
+        self.assertIn('对方肩、臂或腕', prompt)
+        self.assertNotIn(visual_plan.SOURCE_ACTIONS, prompt)
+
     def test_malformed_review_stops_after_one_retry(self):
         plan = self.paired_fixture()
         self.worker.request['local_batch'] = True

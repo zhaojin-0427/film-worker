@@ -148,7 +148,8 @@ class MotionBindingTests(unittest.TestCase):
         with (patch.object(shot_draft, 'HERE', modules), patch.object(preview_cache, 'HERE', modules),
               patch.object(motion_cache, '__file__', str(modules / 'motion_cache.py'))):
             inputs = motion_cache.identity(digest(self.source), [1], 3)
-            for name in ('motion_fit', 'motion_binding', 'motion_framing', 'motion_limb_fit', 'motion_pairing'):
+            for name in ('motion_fit', 'motion_binding', 'motion_framing', 'motion_limb_fit', 'motion_pairing',
+                         'motion_facing', 'motion_observations', 'support_inversion', 'support_reach'):
                 with self.subTest(name=name):
                     before = shot_draft.inputs_hash(self.stage), preview_cache.renderer_version()
                     (modules / (name + '.py')).write_text('updated')

@@ -8,7 +8,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 COMPILE_MODULES = ('production_palette.py', 'actor_guard.py', 'preview_cache.py', 'contact_*.py', 'support_*.py',
-                   'motion_binding.py', 'motion_pairing.py', 'motion_framing.py', 'motion_limb_fit.py', 'motion_fit.py')
+                   'motion_binding.py', 'motion_pairing.py', 'motion_framing.py', 'motion_limb_fit.py', 'motion_fit.py',
+                   'motion_observations.py', 'motion_facing.py')
 
 
 def candidate_starts(scores, dark_transition):

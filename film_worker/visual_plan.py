@@ -8,12 +8,13 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from itertools import combinations, groupby
 from pathlib import Path
+from statistics import median
 from threading import Event
 
 import av
 from PIL import Image, ImageDraw, ImageOps
 
-from . import contact_checks, draft_review, job_metrics, media, model, quality
+from . import contact_checks, draft_review, job_metrics, media, model, motion_observations, quality
 from .engineering_checks import EngineeringValidationError
 from .preview_cache import valid_hashes
 from .production_palette import prompt_table
@@ -24,10 +25,13 @@ from .state import slot
 SEGMENT_LIMIT = 112
 SOURCE_ACTIONS = '''先用背景和固定物核对推拉、摇移与滚转，给相机设键。按遮挡前后的脸、衣着、运动方向续接角色，检测编号只在局部参考。
 保留近景裁切和画外位置。screen_h 按完整直立身高估算，可大于 1。anchor 是从根沿世界竖直方向的高度比例，0.92 只在直立时近似面部。倾身、腾空或倒置时用髋与支撑点推回根位置，不能把鼻尖当直立参考点。
-逐人按自身左右肩→肘→腕追踪两手，核对腕高过肩、举起与收回。手或物先入画时从首次可见帧设键。腕近只提示核对，凭物件轮廓确认持物手。准备、共持、分离、收手分别设键，分离后核对双方两只手的去向。交接小件优先用独立单件和 handoffs。
-如有翻腾，按蓄力、离地、横身、倒置、回正、落地缓冲和站稳逐段设键。结合头髋脚的相对高度核对整身 rot 和重心，避免只转 torso 或大角度插值走反向。'''
+先按连续髋宽和左右次序校准骨盆 rot，再按肩宽和左右次序校准胸口 torso，保住已对齐的头位与机位。侧身重叠、遮挡或单帧换序时看前后轮廓，不据此翻身或交换双手。
+逐人按自身肩→肘→腕追踪两手，核对举起与收回。手或物先入画时从首次可见帧设键。分清伸向谁的哪侧手、前臂、上臂、肩或道具。接近、保持、松开、收手分别设键，看遮挡前后双方两手去向。保留投影间距和纵深，近不等于接触。凭轮廓确认持物手，交接小件用独立单件和 handoffs。
+翻腾按蓄力、离地、横身、倒置、回正、落地缓冲和站稳设整身 rot 与重心键，避免大角度插值走反向。逐段看头肩背、哪只手、脚何时承重或离地，按实际支撑转换设肩肘与根键，防悬空、入地、滑移。弱腕或缺测只查原图，不猜支撑侧。'''
 SOURCE_MEASUREMENTS = ('poses 为[源帧,[[局部编号,关节表],…]]，点为[原图x,y,置信度]，右下为正。'
-                       'observations 为[帧,核对项,编号,…]，腕近列两组编号和自身L/R，框贴边指画面边缘。'
+                       'observations 为[样帧,核对项,编号,…]。腕近列两组编号和自身L/R，框贴边指画面边缘。'
+                       '区间项续列[起帧,末帧,…]，肩髋横距列左右肩、左右髋的横坐标差中位数(自身L减R，像素)，'
+                       '腕部接近列己侧、对方编号、对方侧、部位、腕到点或臂段的像素距离中位数，支撑核对列待查现象。'
                        'border_shift 为[起帧,末帧,边缘纹理dx,dy]像素。以上仅为二维线索，缺测不等于出画。')
 
 
@@ -129,7 +133,8 @@ def motion_context(worker, numbers=None):
     cuts = visible.intersection(report.get('cuts', []))
     result = dict(cuts=sorted(cuts), size=size, poses=[],
                   review_frames=[n for n in report.get('review_frames', []) if n in visible])
-    frames, shifts, edges = {}, {}, {}
+    frames, measured = {}, {}
+    shifts, edges, support = {}, {}, []
     previous_shot = None
     last = max(visible, default=0)
     with (folder / "tracks.jsonl").open(encoding="utf-8") as stream:
@@ -146,7 +151,11 @@ def motion_context(worker, numbers=None):
             previous_shot = row.get('shot')
             if n not in cuts and row.get('camera_shift'):
                 shifts[n] = row['camera_shift']
-            frames[n] = _direct_poses(row, *size)
+            measured[n] = frames[n] = motion_observations.direct_poses(row, size, support=support)
+            # Legacy coordinates without provenance can still illustrate a
+            # frame, but cannot establish a reach, a turn or a support phase.
+            if any('source' not in j for person in row['people'] for j in person.get('joints', {}).values()):
+                frames[n] = _direct_poses(row, *size)
             for person in row['people']:
                 if person['id'] in frames[n] and person.get('box'):
                     x, y, right, bottom = person['box']
@@ -158,6 +167,7 @@ def motion_context(worker, numbers=None):
     # Track cuts also include omitted ranges, unlike the source cut list in the prompt.
     scale = min(size)
     peaks = _action_peaks(frames, cuts, scale)
+    intervals = _intervals(peaks, measured, support, cuts, size)
     shifts = _border_motion(shifts, scale)
     if shifts:
         result['border_shift'] = shifts
@@ -178,20 +188,40 @@ def motion_context(worker, numbers=None):
     # Bound the serialized payload even for crowds. Leave room for both ends and
     # several turns, then prefer strong motion away from already selected poses.
     budget, limit = (12000, 24) if numbers is None else (6400, 16)
+    overview = numbers is None and len(visible) > SEGMENT_LIMIT
+    # A hand changing target or support can be important even when the two
+    # observations are close together in a sparse, whole-film layout.
+    base = .5 if overview and intervals else .35
     result['observations'] = []
+    # Very long clips can spend the whole layout budget on candidate cuts
+    # alone. All cuts still delimit measurements, even when the list is thinned.
+    for field in ('cuts', 'review_frames'):
+        while len(compact(result[field])) > budget // 4:
+            result[field] = result[field][::2]
     remaining = budget - len(compact(result))
     spacing = max(3, len(visible) / limit)
     distance = dict.fromkeys(scores, spacing)
     ends = [min(scores), max(scores)] if scores else []
     while scores and len(result['poses']) < limit:
-        n = ends.pop(0) if ends else max(scores, key=lambda f: scores[f] * (.35 + .65 * distance[f] / spacing))
+        n = ends.pop(0) if ends else max(scores, key=lambda f: scores[f] * (base + (1 - base) * distance[f] / spacing))
         del scores[n]
         selected = []
         _, keys, cue = peaks.get(n, (0, (), None))
+        observations = [(keys, cue)] if cue else []
+        observations.extend(intervals.get(n, []))
+        actors = {key for participants, _ in observations for key in participants}
         # Reserve room for the pair, then include other people when there is space.
         slots = min(1 + len(scores), limit - len(result['poses']))
         for key in ranked[n]:
-            person = [key, frames[n][key]]
+            points = frames[n][key]
+            if overview:
+                # Keep the participant chains. Bystander landmarks can locate
+                # the cast without crowding out another action's picture.
+                if key not in actors and key not in keys and selected:
+                    points = {k: v for k, v in points.items() if k.endswith(('nose', 'shoulder', 'hip'))} or points
+                elif any(label[1] == '腕部接近' for actors, label in intervals.get(n, []) if key in actors):
+                    points = {k: v for k, v in points.items() if not k.endswith(('knee', 'ankle'))}
+            person = [key, _rounded(points)]
             cap = remaining if len(selected) < 2 else remaining // slots
             if len(compact([n, selected + [person]])) + 1 <= min(cap, budget // 6):
                 selected.append(person)
@@ -199,9 +229,11 @@ def motion_context(worker, numbers=None):
             break
         result['poses'].append([n, selected])
         remaining -= len(compact([n, selected])) + 1
-        if cue and set(keys) <= dict(selected).keys() and len(compact(cue)) + 1 <= remaining:
-            result['observations'].append(cue)
-            remaining -= len(compact(cue)) + 1
+        included = dict(selected).keys()
+        for participants, label in observations:
+            if set(participants) <= included and len(compact(label)) + 1 <= remaining:
+                result['observations'].append(label)
+                remaining -= len(compact(label)) + 1
         for other in scores:
             distance[other] = min(distance[other], abs(n - other))
     result['poses'].sort()
@@ -303,26 +335,44 @@ def _action_peaks(frames, cuts, scale):
     return peaks
 
 
-def _direct_poses(row, width, height):
-    from .motion_alignment import MIN_CONFIDENCE
+def _rounded(points):
+    return {name: [round(x), round(y), round(confidence, 2)] for name, (x, y, confidence) in points.items()}
 
-    if row.get('excluded'):
-        return {}
-    ids = [p['id'] for p in row['people']]
-    poses = {}
-    for person in row['people']:
-        key = person['id']
-        if (person.get('ambiguous') or ids.count(key) != 1 or person.get('box_source') == 'interpolated'
-                or person.get('detection_confidence', 1) < .5):
-            continue
-        points = {name: [round(j['x']), round(j['y']), round(j['confidence'], 2)]
-                  for name, j in person['joints'].items()
-                  if j.get('source', 'pose') == 'pose' and MIN_CONFIDENCE <= j['confidence'] <= 1
-                  and j['x'] is not None and j['y'] is not None and 0 <= j['x'] < width and 0 <= j['y'] < height
-                  and not name.endswith(('_ear', '_eye'))}
-        if points:
-            poses[key] = points
-    return poses
+
+def _direct_poses(row, width, height):
+    people = motion_observations.direct_poses(row, (width, height), legacy=True)
+    return {key: _rounded(points) for key, points in people.items()}
+
+
+def _intervals(peaks, frames, support, cuts, size):
+    """Use one representative picture per run. Keep coincident cues together."""
+    intervals = defaultdict(list)
+
+    def highlight(n, score, keys, label):
+        old, actors, cue = peaks.get(n, (0, (), None))
+        if score > old:
+            peaks[n] = score, keys, None
+            if cue:
+                intervals[n].append((actors, cue))
+        intervals[n].append((keys, label))
+
+    for (actor, side, target, other, part), run in motion_observations.reach_runs(frames, cuts, size):
+        first, last = run[0][0], run[-1][0]
+        n = (first + last) // 2
+        gap = round(median(distance for _, distance in run))
+        highlight(n, 12 + min(5, len(run) / 2), (actor, target),
+                  [n, '腕部接近', actor, first, last, side, target, other, part, gap])
+    for actor, first, last, n, state in motion_observations.support_runs(support, cuts):
+        score = 3 if state.endswith('脚候选') else 11 + min(last - first, 10)
+        highlight(n, score, (actor,), [n, '支撑核对', actor, first, last, state])
+    for actor, first, last, shoulder, hip in motion_observations.width_runs(frames, cuts, size):
+        # Pair the widths with the interaction where possible, even if a
+        # higher-scoring isolated wrist or inversion occupies the same frame.
+        candidates = [n for n in range(first, last + 1) if n in intervals and
+                      any(actor in keys and label[1] == '腕部接近' for keys, label in intervals[n])]
+        n = max(candidates, key=lambda n: peaks[n][0]) if candidates else (first + last) // 2
+        highlight(n, 4, (actor,), [n, '肩髋横距', actor, first, last, shoulder, hip])
+    return intervals
 
 
 def _motion_rank(people, before, after, scale):
@@ -524,6 +574,7 @@ def first_pass(worker, old, phase, instruction):
 候选切点只供参考。遮挡、甩动、闪光、转身和快速运镜时，空间连续就保持同一镜头、机位轨迹和人物 ID。
 先建齐会入画的角色和关键道具，人物按身份固定配色，不随左右位置、遮挡或跟踪编号交换。保留进出画轨迹、前后层次、支撑面和动作转折。
 {scope}持续手持可挂接前臂，交接或抛接用独立轨道。静止段保持。
+确认水平地面时，本次就按角色在 support 填实际 ground_z（米），包括翻腾者，地面不明时省略。仅原片确认手贴对方时写 reaches，按接触处标定两人纵深，让手臂够到。只因投影靠近不填。
 优先把关键帧用于人物和交互物。保留支撑、遮挡、透视所需的几何，远景按主要轮廓合并，不逐个搭建装饰、文字和灯具。
 复杂物件用 group，parts 为数组，如 [{{"name":"floor","kind":"box","size":[8,8,0.1],"at":[0,0,-0.05]}}]。不要使用图片贴片。{quality.L3_RULES}
 {prompt_table()}
@@ -545,6 +596,7 @@ def first_pass(worker, old, phase, instruction):
         for shot in candidate['shots']:
             try:
                 contact_checks.handoff_ranges(shot, candidate['objects'])
+                contact_checks.reach_ranges(shot, candidate['objects'])
             except ValueError as exc:
                 raise EngineeringValidationError(str(exc)) from exc
 
@@ -620,6 +672,10 @@ def segment_handoffs(shot, objects, start, end, ranges):
             result.append(dict(row, end=min(start - 1, row['end'])))
         if row['end'] > end:
             result.append(dict(row, start=max(end + 1, row['start'])))
+    try:
+        contact_checks.reach_ranges(dict(shot, handoffs=result), objects)
+    except ValueError as exc:
+        raise EngineeringValidationError(str(exc)) from exc
     return sorted(result, key=lambda row: row['start'])
 
 
@@ -901,11 +957,19 @@ def refine(worker, phase, plan, instruction):
         if single_pass and (risks := [n for n in numbers if n in required]):
             mode += (f'本段可能入画或无法确定的相交、脱手风险在 {frame_ranges(risks)}。'
                      '仅以对比画面为依据。画外接触、遮挡下无法确认的现象和轻微偏差只记入 notes。')
+            if any(entry['start'] <= n <= entry['end'] for entry in shot.get('reaches', []) for n in risks):
+                mode += '核对原片中手与对方肩、臂或腕的接触是否在白模里明显分离。'
         if phase == 'codex':
             mode += SOURCE_ACTIONS + ('如有明确交接，补充本段全部持物时间。可在 patch 中单独给出 handoffs 数组或同时修改 changes，'
                      '例 [{"object":"物件ID","actor":"人物ID","side":"R","start":起帧,"end":末帧}]。'
                      '仅无挂接的独立单件小道具，各边不超过 0.4 米。角色自身 L/R，同时最多两手。'
                      f"当前镜头持物声明 {compact(shot.get('handoffs', []))}。")
+            reaches = [entry for entry in shot.get('reaches', []) if entry['start'] <= end and entry['end'] >= start]
+            ground = {actor: spec['ground_z'] for actor, spec in (shot.get('support') or {}).items()
+                      if spec.get('ground_z') is not None}
+            if reaches or ground:
+                mode += (f'本段布局只读，人物接触 {compact(reaches)}，各人地面高度（米）{compact(ground)}。'
+                         '按原图核对可达距离与支撑变化，接触中的手不可同时交接物品。')
         if final:
             response = '''本轮只复核，禁止改动轨道。确实存在明显穿模、角色缺失、严重动作错位等影响交付的问题，必须阻断，返回
 {"action":"block","notes":"严重可见问题","issues":[{"start":起帧,"end":末帧,"source":"原片可见现象","difference":"白模具体可见偏差或量化差值","fix":"本段修正措施"}]}。
