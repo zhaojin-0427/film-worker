@@ -5,7 +5,7 @@ if __package__:
     from .contact_math import TAGS, _rotations, clear_poses, contacts, moved
     from .motion_anchor import calibrate
     from .motion_fit import CHAINS, _camera, _chain, _pixels, _projection, _same_view
-    from .motion_flight import fit_flight
+    from .motion_flight import fit_flight, fit_transfer
     from .motion_limb_fit import fit_limb
     from .support_balance_evidence import evidence
     from .support_cartwheel import _bend, _low
@@ -14,7 +14,7 @@ else:
     from contact_math import TAGS, _rotations, clear_poses, contacts, moved
     from motion_anchor import calibrate
     from motion_fit import CHAINS, _camera, _chain, _pixels, _projection, _same_view
-    from motion_flight import fit_flight
+    from motion_flight import fit_flight, fit_transfer
     from motion_limb_fit import fit_limb
     from support_balance_evidence import evidence
     from support_cartwheel import _bend, _low
@@ -300,11 +300,16 @@ def fit_balance(motion, scene, shot, objects, joints, camera, planted, fixed=())
                                            refs, tips, motion.geometry[a], floor, support)
                 options = dict(support=support, anchors=anchors, camera=camera,
                                movers=movers, grounds=grounds, trace=[])
-                # A failed interpolated leg swing must not undo the independently
-                # calibrated supports. Both candidates stay inside the compiler.
-                fitted = edits and bake(*args, flight, turns, **options)
+                body, axes_fit, coupled = fit_transfer(flight, turns, matrices, anchors, motion.shot_rows,
+                                                      motion.size, refs, tips, motion.geometry[a], floor, support)
+                # Keep the calibrated contacts if a coupled pose or an intervening
+                # swing collides in Blender. No extra preview or review is needed.
+                joint_fit = bool(coupled) and bake(*args, body, axes_fit, foot_tips=tips, **options)
+                fitted = joint_fit or (edits and bake(*args, flight, turns, **options))
                 if fitted or bake(*args, locked, turns, **options):
                     changes = motion.changes[root.name]
+                    if joint_fit:
+                        changes['body_fit'] = coupled
                     if fitted:
                         changes.update(edits)
                     if spread:

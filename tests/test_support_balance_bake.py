@@ -57,7 +57,7 @@ def snapshot():
     return {c: [(tuple(p.co), p.interpolation) for p in c.keyframe_points]
             for ob in parts.values() for c in _curves(ob)}
 
-def rejected(args, reason):
+def rejected(args, reason, **options):
     trace = []
     before = snapshot()
     def properties():
@@ -65,7 +65,7 @@ def rejected(args, reason):
                  for p in c.keyframe_points] for c in before]
     original = properties()
     pose = _pose(limbs)
-    assert not bake(*args, trace=trace)
+    assert not bake(*args, trace=trace, **options)
     assert len(trace) == 1 and trace[0]['kind'] == reason, trace
     assert snapshot() == before
     assert properties() == original
@@ -155,8 +155,81 @@ del joints['other']
 limbs['head'].lock_rotation[1] = True
 rejected(args, 'channels')
 limbs['head'].lock_rotation[1] = False
+curve = next(_curves(limbs['torso']))
+for field in ('lock', 'mute'):
+    setattr(curve.group, field, True)
+    rejected(args, 'channels')
+    setattr(curve.group, field, False)
+action = limbs['torso'].animation_data
+for field, value in (('action_influence', .75), ('action_blend_type', 'ADD')):
+    old = getattr(action, field)
+    setattr(action, field, value)
+    rejected(args, 'channels')
+    setattr(action, field, old)
 next(_curves(root)).keyframe_points[0].interpolation = 'BEZIER'
 rejected(args, 'channels')
+''')
+
+    def test_additional_transform_channels_are_preserved(self):
+        self.run_blender(_SETUP + '''
+args = prepare(4, (162, 190))
+for ob, path in ((root, 'scale'), (root, 'delta_location'), (limbs['torso'], 'location')):
+    ob.keyframe_insert(data_path=path, frame=4)
+    rejected(args, 'channels')
+    ob.keyframe_delete(data_path=path, frame=4)
+''')
+
+    def test_fixed_foot_cannot_slide_or_lift_between_grounded_endpoints(self):
+        self.run_blender(_SETUP + '''
+from contact_support import _tip
+args = prepare(4, (0, 0))
+poses, axes = args[-2:]
+tips = {0: _tip(limbs['shin.L']), 2: _tip(limbs['shin.R']), 4: _tip(limbs['forearm.L'])}
+start = poses[4] = _pose(limbs)
+start[:, 2, 3] += .0005 - _low(start, shapes, floor).min()
+axes[4] = np.eye(3)
+
+# The root moves along a chord while the supporting foot rotates along an arc.
+turn = axes[5] = np.array(rotation((0, 0, 40)).to_matrix())
+for j, tag in ((0, 'shin.L'), (2, 'shin.R')):
+    pivot = start[j + 1, :3, 3] + tips[j]
+    finish = poses[5] = start.copy()
+    finish[:, :3, :3] = turn @ start[:, :3, :3]
+    finish[:, :3, 3] = (start[:, :3, 3] - pivot) @ turn.T + pivot
+    error = rejected(args, 'foot', foot_tips=tips)
+    assert 4 < error['frame'] < 5 and error['tag'] == tag and error['drift_m'] > .001 * scale, error
+
+# Rolling across the flat sole lifts both corners midway. The other leg stays down.
+axes[5] = np.eye(3)
+finish = poses[5] = start.copy()
+finish[1, :3, :3] = np.array(rotation((-7, 0, 0)).to_matrix())
+finish[:, :2, 3] += tips[0][:2] - finish[1, :2, :3] @ tips[0]
+error = rejected(args, 'foot', foot_tips=tips)
+assert 4 < error['frame'] < 5 and error['tag'] == 'shin.L' and error['gap_m'] > .002 * scale, error
+assert error['drift_m'] < .001 * scale, error
+assert bake(*args)
+''')
+
+    def test_foot_checks_allow_liftoff_landing_and_moving_endpoints(self):
+        self.run_blender(_SETUP + '''
+from contact_support import _tip
+args = prepare(4, (0, 0, 0, 0))
+poses, axes = args[-2:]
+tips = {0: _tip(limbs['shin.L']), 2: _tip(limbs['shin.R']), 6: None}
+start = _pose(limbs)
+start[:, 2, 3] += .0005 - _low(start, shapes, floor).min()
+for f in poses:
+    poses[f], axes[f] = start.copy(), np.eye(3)
+lift = poses[5]
+lift[1, :3, :3] = np.array(rotation((-22, 0, 0)).to_matrix())
+lift[:, :2, 3] += tips[0][:2] - lift[1, :2, :3] @ tips[0]
+assert _low(lift, shapes, floor)[1] > .002 * scale
+# A turn about the root moves both grounded feet along curved paths.
+turn = axes[7] = np.array(rotation((0, 0, 40)).to_matrix())
+poses[7][:, :3, :3] = turn @ start[:, :3, :3]
+poses[7][:, :3, 3] = start[:, :3, 3] @ turn.T
+trace = []
+assert bake(*args, foot_tips=tips, trace=trace), trace
 ''')
 
     def test_a_grounded_head_cannot_substitute_for_the_required_hand(self):

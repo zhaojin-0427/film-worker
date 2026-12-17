@@ -51,6 +51,7 @@ class FirstPassObservationsTest(unittest.TestCase):
         self.assertRegex(visual_plan.SOURCE_ACTIONS, r'分散[^。]*静景[^。]*近景承重关节[^。]*联合校准')
         self.assertRegex(prompt, r'鞋底朝向[^。]*透视缩短[^。]*相对镜头的远近')
         self.assertRegex(prompt, r'遮挡后重新出现[^。]*肩髋朝向[^。]*续接角色')
+        self.assertRegex(prompt, r'承重点[^。]*骨盆和胸腔[^。]*双臂双腿')
 
     def test_hand_to_head_support_keeps_projection_and_holds_in_one_short_request(self):
         self.worker.count = 8

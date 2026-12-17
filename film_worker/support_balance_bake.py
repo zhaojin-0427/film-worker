@@ -26,8 +26,8 @@ _STEPS = 24
 def _linear(ob, path, size):
     curves = sorted((c for c in _curves(ob) if c.data_path == path), key=lambda c: c.array_index)
     if ([c.array_index for c in curves] == list(range(size)) and all(
-            c.keyframe_points and all(p.interpolation == 'LINEAR' and not p.co.x % 1
-                                      for p in c.keyframe_points) for c in curves)):
+            c.keyframe_points and not (c.group and (c.group.lock or c.group.mute))
+            and all(p.interpolation == 'LINEAR' and not p.co.x % 1 for p in c.keyframe_points) for c in curves)):
         return curves
 
 
@@ -44,6 +44,11 @@ def _channels(actor):
         paths = {'rotation_quaternion': 4}
         if tag == 'root':
             paths['location'] = 3
+        action = ob.animation_data
+        if (not action or action.action_influence != 1. or action.action_blend_type != 'REPLACE'
+                or any(c.data_path not in paths and c.data_path in ('location', 'scale', 'delta_location',
+                       'delta_scale', 'delta_rotation_euler', 'delta_rotation_quaternion') for c in _curves(ob))):
+            return
         for path, size in paths.items():
             curves = _linear(ob, path, size)
             if not curves:
@@ -220,8 +225,31 @@ def _bridge(scene, parts, shapes, scale, floor, location, frames, anchors, floor
             _sparse(curve, f, path)
 
 
-def _verify(scene, joints, a, geometry, root, floor, frames, keys, axes, support, anchors, movers, grounds):
+def _foot_holds(parts, shapes, scale, floor, frames, keys, foot_tips):
+    """Only a grounded, stationary distal cap at both ends establishes a hold."""
+    holds = {}
+    for j in (0, 2):
+        if j not in foot_tips:
+            continue
+        i, tip = j + 1, foot_tips[j]
+        mesh = parts[TAGS[i]].data
+        cap = list(max(mesh.polygons, key=lambda p: p.center.length_squared).vertices)
+        vertices = shapes[i].vertices[cap]
+        previous = None
+        for f in frames:
+            m = keys[f][i]
+            gap = (vertices @ m[2, :3]).min() + m[2, 3] - floor
+            xy = m[:2, :3] @ tip + m[:2, 3] if gap <= .002 * scale else None
+            if previous is not None and xy is not None and np.linalg.norm(xy - previous) <= .0004 * scale:
+                holds.setdefault(f - 1, []).append((i, tip, cap, previous, xy))
+            previous = xy
+    return holds
+
+
+def _verify(scene, joints, a, geometry, root, floor, frames, keys, axes, support, anchors, movers, grounds,
+            foot_tips=None):
     shapes, scale = geometry[a]
+    holds = _foot_holds(joints[a], shapes, scale, floor, frames, keys, foot_tips) if foot_tips else {}
     if support:
         palm = support.j + 1
         mesh = joints[a][TAGS[palm]].data
@@ -242,6 +270,13 @@ def _verify(scene, joints, a, geometry, root, floor, frames, keys, axes, support
         gap = world[1][:, 2] - floor
         if not -1e-5 <= gap.min() <= .004:
             return dict(kind='ground', frame=t, tag=TAGS[gap.argmin()], gap_m=float(gap.min()))
+        if sub:
+            for i, tip, sole, left, right in holds.get(f, ()):
+                xy = pose[i, :2, :3] @ tip + pose[i, :2, 3]
+                drift = np.linalg.norm(xy - (left + (right - left) * (sub / _STEPS)))
+                height = world[0][i][sole, 2].min() - floor
+                if not (drift <= .001 * scale and height <= .002 * scale):
+                    return dict(kind='foot', frame=t, tag=TAGS[i], drift_m=float(drift), gap_m=float(height))
         if support:
             # An unrelated foot or elbow on the floor cannot stand in for the load-bearing part.
             if t <= support.release - 1 and world[0][palm][cap, 2].min() - floor > .012 * scale:
@@ -284,7 +319,7 @@ def _invalid(frames, keys, axes, floor):
 
 
 def bake(scene, shot, joints, a, geometry, root, floor, keys, axes, *, support=None, trace=None,
-         anchors=None, camera=None, movers=None, grounds=None) -> bool:
+         anchors=None, camera=None, movers=None, grounds=None, foot_tips=None) -> bool:
     """Commit only a complete, clear shot. Restore sparse channels and playhead on failure."""
     current, sub = scene.frame_current, scene.frame_subframe
     saved = {}
@@ -306,7 +341,7 @@ def bake(scene, shot, joints, a, geometry, root, floor, keys, axes, *, support=N
                 _overlap(scene, parts, *geometry[a], floor, channels, anchors)
             _bridge(scene, parts, *geometry[a], floor, channels['location'], frames, anchors, floors)
             failure = _verify(scene, joints, a, geometry, root, floor, frames, keys, axes, support,
-                              anchors, movers or {}, grounds or {})
+                              anchors, movers or {}, grounds or {}, foot_tips)
             if not failure:
                 saved.clear()
                 return True

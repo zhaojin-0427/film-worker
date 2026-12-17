@@ -5,18 +5,22 @@ import numpy as np
 
 if __package__:
     from .contact_math import TAGS, contacts, moved
+    from .motion_body import continuous, solve_body
     from .motion_cast_holds import _same
     from .motion_depth import fit_depth
-    from .motion_fit import CHAINS, _chain, _observed, _pixels, _same_view
+    from .motion_fit import CHAINS, _chain, _observed, _pixels, _projection, _same_view
     from .motion_limb_fit import fit_limb
+    from .support_balance_evidence import _plants
     from .support_cartwheel import _bend, _low
     from .support_inversion import _anchor
 else:
     from contact_math import TAGS, contacts, moved
+    from motion_body import continuous, solve_body
     from motion_cast_holds import _same
     from motion_depth import fit_depth
-    from motion_fit import CHAINS, _chain, _observed, _pixels, _same_view
+    from motion_fit import CHAINS, _chain, _observed, _pixels, _projection, _same_view
     from motion_limb_fit import fit_limb
+    from support_balance_evidence import _plants
     from support_cartwheel import _bend, _low
     from support_inversion import _anchor
 
@@ -284,3 +288,91 @@ def fit_flight(keys, matrices, anchors, rows, size, refs, tips, geometry, floor,
         if changed:
             changes['depth_' + TAGS[j][-1]] = changed
     return revised, changes
+
+
+def _body_targets(group, image, support, size):
+    """Use the verified supporting hand to disambiguate the torso in an inversion."""
+    wrist = CHAINS[support.j][-1]
+    candidates = defaultdict(list)
+    for row in group:
+        matches = list(_plants(row, size, support.opening[wrist]))
+        if not matches:
+            continue
+        if len(matches) != 1 or matches[0][1] != support.j:
+            return {}
+        person, _, point = matches[0]
+        if (person['detection_confidence'] < .6 or person.get('ambiguous')
+                or np.linalg.norm(np.subtract(image[wrist], point)) > .06 * size[1]):
+            continue
+        for j, names in CHAINS.items():
+            for index, name in enumerate(names):
+                xy = _observed(person, name, size, .42)
+                if not xy or name not in image:
+                    continue
+                error = np.linalg.norm(np.subtract(image[name], xy))
+                other = CHAINS[j ^ 2][index]
+                far = _observed(person, other, size)
+                paired = (far and _observed(person, name, size)
+                          and np.subtract(xy, far) @ np.subtract(image[name], image[other]) > (.03 * size[1])**2)
+                if (error > .13 * size[1] or (not paired and
+                        error > np.linalg.norm(np.subtract(image[other], xy)) - .015 * size[1])):
+                    continue
+                confidence = person['joints'][name]['confidence']
+                if confidence < .45 and error > .045 * size[1]:
+                    continue
+                if confidence < .6:
+                    confidence *= .5
+                candidates[name].append((*xy, confidence))
+        nose = _observed(person, 'nose', size, .65)
+        if nose:
+            candidates['nose'].append((*nose, .5))
+    targets = {}
+    for name, votes in candidates.items():
+        if np.ptp(votes, axis=0)[:2].max() <= .05 * size[1]:
+            x, y, confidence = np.median(votes, axis=0)
+            targets[name] = ((x, y), confidence)
+    return targets
+
+
+def fit_transfer(keys, axes, matrices, anchors, rows, size, refs, tips, geometry, floor, support):
+    """Couple the four chains to the calibrated palm, head and any planted foot."""
+    views = {f: _view(m, anchors.transforms[f], size) for f, m in matrices.items()}
+    groups = _pictures(rows, keys, views, support.release)
+    updated, turns, changed = dict(keys), dict(axes), []
+    shapes, scale = geometry
+    evidence = {}
+    for f, group in groups.items():
+        if f >= support.release:
+            break
+        image = _projection(views[f], keys[f], refs, anchors.center)
+        if len(image) != 13:
+            continue
+        # A subpixel camera pan can split one source pose into several
+        # distinct transforms. Pool observations, never the transforms.
+        projected = np.array(list(image.values()))
+        if (not evidence or f == anchors.head_on or np.max(abs(projected - previous)) > 1.
+                or not _same(group[0].get('luma'), first.get('luma'), .5)):
+            previous, first, pool = projected, group[0], []
+        pool.extend(group)
+        evidence[f] = image, pool
+    for f, (image, pool) in evidence.items():
+        pose = keys[f]
+        targets = _body_targets(pool, image, support, size)
+        if not targets:
+            continue
+        low = _low(pose, shapes, floor)
+        pins = [support.j]
+        if f >= anchors.head_on:
+            pins.append(9)
+        pins.extend(j for j in (0, 2) if low[j + 1] < .012 * scale)
+        result = solve_body(pose, axes[f], views[f], refs, tips, anchors.center, geometry,
+                            floor, pins, targets, size[1])
+        if result is None:
+            continue
+        for row in groups[f]:
+            number = row['frame']
+            updated[number], turns[number] = result
+            changed.append(number)
+    if len(changed) < 2 or not continuous(keys, updated, refs, anchors.center, scale):
+        return keys, axes, []
+    return updated, turns, changed
