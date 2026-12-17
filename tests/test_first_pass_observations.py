@@ -64,7 +64,8 @@ class FirstPassObservationsTest(unittest.TestCase):
         self.assertRegex(prompt, r'anchor=0(?![.\d])')
         for cue in ('Rz·Ry·Rx', '脚底根→腰→颈→头顶', 'rot·torso·head', '掌在头哪侧', '自身L/R',
                     '画面投影', '头顶触地与松手', '各自承重期保持同一世界支点', '投影随机位变化',
-                    '共同承重时同时稳住两点', '松手即解除掌面约束', '肘腕高差', '原片重复画格'):
+                    '共同承重时同时稳住两点', '松手即解除掌面约束', '肘腕高差', '原片重复画格',
+                    '全场人物', '配角独立微动', '髋→膝→踝和鞋端轮廓', '从两端沿同侧骨链续接', '保留弧顶'):
             self.assertIn(cue, visual_plan.SOURCE_ACTIONS)
         self.assertRegex(visual_plan.SOURCE_ACTIONS, r'腕点[^。]*遮挡[^。]*存疑不贴地')
         self.assertIn('勿把腕点压到地面', prompt)

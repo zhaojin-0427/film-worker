@@ -2,6 +2,7 @@
 import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from itertools import pairwise
 
 import numpy as np
 
@@ -220,6 +221,90 @@ def _targets(rows, pairs, size, locked, occupied, projected=None, held=(), radii
     return tracks
 
 
+def _bridge_gap(observed, draft, times, names, size, anchors):
+    """Carry the observed offsets along the draft arc, including a hidden apex."""
+    _, left, right, _ = anchors
+    residual = np.stack([observed[f] - draft[f] for f in anchors])
+    if (np.linalg.norm(residual, axis=2).max() > .15 * min(size) or
+            np.linalg.norm(np.diff(residual, axis=0), axis=2).max() > .09 * min(size)):
+        return {}
+    gap = {}
+    for f in range(left + 1, right):
+        t = (times[f] - times[left]) / (times[right] - times[left])
+        estimate = draft[f] + (1 - t) * residual[1] + t * residual[2]
+        points = observed[f]
+        if (not ((estimate >= 0) & (estimate < size)).all() or
+                any(p and math.dist(p, q) > .06 * min(size) for p, q in zip(points, estimate))):
+            return {}
+        goal = tuple(p or tuple(q) for p, q in zip(points, estimate))
+        gap[f] = goal, [k for k, p in zip(names, points) if p is None]
+    return gap
+
+
+def _occluded(rows, pairs, projected, size, key, values, occupied, bottom, planted, fps):
+    """Bridge short losses of a free chain between two pairs of complete observations."""
+    actor, j, shot, identity = key
+    root, middle, tip = CHAINS[j]
+    opposite = CHAINS[j ^ 2][0]
+    start = rows[0]['frame']
+    # Count each repeated picture once. The physical gap still includes
+    # every frame, including repeats, when checking time and collisions.
+    heads, ends, times = {}, {}, {}
+    for row in rows:
+        f = row['frame']
+        head = heads.get(f - 1, f) if row.get('repeat_previous') else f
+        heads[f] = head
+        ends[head] = f
+        times[f] = row.get('time_s', f / fps) if f == head else times[head]
+    anchors = {f for f, (mid, _) in values.items() if mid}
+    inferred = {}
+    for left, right in pairwise(sorted(anchors)):
+        if not (1 <= right - left - 1 <= .15 * fps and heads[left + 1] == left + 1 and heads[right] == right):
+            continue
+        prior, following = heads[left] - 1, ends[right] + 1
+        if prior not in anchors or following not in anchors:
+            continue
+        window = rows[prior - start:following + 1 - start]
+        if (not 0 < times[right] - times[left + 1] <= .15 + 1e-6
+                or any(not times[f] > times[f - 1] for f in range(left + 1, right + 1) if heads[f] == f)):
+            continue
+        observed, draft = {}, {}
+        for row in window:
+            f = row['frame']
+            if (row.get('shot') != shot or pairs[f].get(actor) != identity or row.get('excluded')
+                    or (actor, j) in occupied.get(f, ()) or bottom[f - start] < .02
+                    or j < 4 and (f in planted or f - 1 in planted)):
+                break
+            person = next(p for p in row['people'] if p['id'] == identity)
+            if j < 4 and person.get('foot_state', {}).get(tip) in ('support_candidate', 'slide_candidate'):
+                break
+            image = projected[f][actor]
+            origin = _observed(person, root, size, .55)
+            other = _observed(person, opposite, size, .55)
+            if (not origin or not other or not {root, opposite, middle, tip} <= image.keys()
+                    or np.subtract(origin, other) @ np.subtract(image[root], image[opposite]) < (.03 * min(size))**2):
+                break
+            draft[f] = np.array([image[middle], image[tip]])
+            if left < f < right:
+                # A rejected direct point (weak, stationary foot or outlier) is not an occlusion.
+                points = (_observed(person, middle, size, .55), values.get(f, (None, None))[1])
+                if any(p is None and person['joints'].get(k, {}).get('source') == 'pose'
+                       for k, p in zip((middle, tip), points)):
+                    break
+                observed[f] = points
+                if heads[f] != f and (np.linalg.norm(draft[f] - draft[heads[f]]) > .01 * min(size)
+                                      or points != observed[heads[f]]):
+                    break
+            elif f in anchors and _observed(person, middle, size) and _observed(person, tip, size):
+                observed[f] = values[f]
+            else:
+                break
+        else:
+            inferred.update(_bridge_gap(observed, draft, times, (middle, tip), size,
+                                        (prior, left, right, following)))
+    return inferred
+
+
 def _support_pose(row, identity, before, after, size):
     """Retain an upside-down match displaced by the floor pass, legs only."""
     person = next(p for p in row['people'] if p['id'] == identity)
@@ -397,12 +482,15 @@ class SourceMotion:
         self.count = 0
         self.frames = set()
         self.changes = defaultdict(lambda: defaultdict(list))
+        self.inferred = defaultdict(lambda: defaultdict(list))
 
     def summary(self):
-        return dict(schema_version=1, paired_person_frames=self.count, paired_frames=len(self.frames),
-                    corrected_numbers=sorted({f for entries in self.changes.values()
-                                              for frames in entries.values() for f in frames}),
-                    actors=self.changes)
+        corrected = {f for entries in self.changes.values() for frames in entries.values() for f in frames}
+        report = dict(schema_version=1, paired_person_frames=self.count, paired_frames=len(self.frames),
+                      corrected_numbers=sorted(corrected), actors=self.changes)
+        if self.inferred:
+            report['inferred'] = self.inferred
+        return report
 
     def _sample(self, scene, rows, joints, camera):
         from contact_solver import _pose
@@ -663,15 +751,29 @@ class SourceMotion:
                     repeats = empty_holds(self.shot_rows, list(object_keys(shot['tracks'][a], start, end)))
                     for j in CHAINS:
                         holds[a, j] = _fit_groups(repeats, poses, matrices, a, j)
-        for (a, j, _, track_id), values in tracks.items():
+        fps = scene.render.fps / scene.render.fps_base
+        for key, values in tracks.items():
             if not values:
                 continue
+            a, j, _, track_id = key
             if a not in support:
                 parts, links = dict(joints[a], root=objects[a]), self.links[a]
                 support[a] = _sample(scene, parts, links, start, end, False), links.solids
             track = support[a][0]
             actor = objects[a].name
             groups = holds.get((a, j), {})
+            inferred = {}
+            if not (shot.get('reaches') or shot.get('handoffs') or self.links[a].held):
+                inferred = _occluded(self.shot_rows, pairs, projected, self.size, key, values, occupied,
+                                     track.bottom[TAGS[j + 1]], planted[actor], fps)
+                if inferred:
+                    combined = values | {f: goal for f, (goal, _) in inferred.items()}
+                    values = dict(sorted(combined.items()))
+                    repeated = {}
+                    for f in inferred:
+                        if self.shot_rows[f - start].get('repeat_previous'):
+                            repeated[f] = repeated.get(f - 1, f - 1)
+                    groups = groups | _fit_groups(repeated, poses, matrices, a, j)
             for f, target in values.items():
                 i = f - start
                 group = groups.get(f, (f,))
@@ -714,6 +816,9 @@ class SourceMotion:
                         poses[n][a] = trial
                 for n in group:
                     changes[a].setdefault(n, np.zeros((8, 3)))[j:j + 2] = delta
+                    if n in inferred:
+                        for name in inferred[n][1]:
+                            self.inferred[actor][name].append(n)
                 self.changes[actor][CHAINS[j][2]].extend(group)
         for a, keys in changes.items():
             if keys:
@@ -728,8 +833,7 @@ class SourceMotion:
         plants.update(fit_recovery(self, scene, shot, objects, joints, poses, matrices, pairs,
                                    projected, planted, occupied))
         folded.update(fit_fold(self, scene, shot, objects, joints, poses, matrices, pairs, projected, planted, occupied))
-        self.cartwheels = transitions(self, shot, objects, poses, matrices, pairs, projected, planted,
-                                      scene.render.fps / scene.render.fps_base)
+        self.cartwheels = transitions(self, shot, objects, poses, matrices, pairs, projected, planted, fps)
         fitted = rolling | inverted | turned | reached | plants | folded
         return fitted | {objects[a].name for a, keys in changes.items() if keys}
 

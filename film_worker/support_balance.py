@@ -5,6 +5,7 @@ if __package__:
     from .contact_math import TAGS, _rotations, clear_poses, contacts, moved
     from .motion_anchor import calibrate
     from .motion_fit import CHAINS, _camera, _chain, _pixels, _projection, _same_view
+    from .motion_flight import fit_flight
     from .motion_limb_fit import fit_limb
     from .support_balance_evidence import evidence
     from .support_cartwheel import _bend, _low
@@ -13,6 +14,7 @@ else:
     from contact_math import TAGS, _rotations, clear_poses, contacts, moved
     from motion_anchor import calibrate
     from motion_fit import CHAINS, _camera, _chain, _pixels, _projection, _same_view
+    from motion_flight import fit_flight
     from motion_limb_fit import fit_limb
     from support_balance_evidence import evidence
     from support_cartwheel import _bend, _low
@@ -271,7 +273,7 @@ def fit_balance(motion, scene, shot, objects, joints, camera, planted, fixed=())
                     return set()
             poses[f] = pose
         j = support.j
-        tips = {k: _tip(parts[TAGS[k + 1]]) for k in (j, j - 4)}
+        tips = {k: _tip(parts[TAGS[k + 1]]) for k in (j, 0, 2)}
         if not reverse:
             # Leave an already stable authored plant and its camera intact.
             xy = [_chain(p, j, tips[j])[2, :2] for f, p in poses.items() if f < support.release]
@@ -294,10 +296,17 @@ def fit_balance(motion, scene, shot, objects, joints, camera, planted, fixed=())
                 locked, turns, anchors = calibrated
                 grounds = {b: motion.links[b].ground['z'] for b in movers
                            if motion.links[b].ground.get('source') == 'explicit'}
-                errors = []
-                if bake(*args, locked, turns, support=support, anchors=anchors, camera=camera,
-                        movers=movers, grounds=grounds, trace=errors):
+                flight, edits = fit_flight(locked, matrices, anchors, motion.shot_rows, motion.size,
+                                           refs, tips, motion.geometry[a], floor, support)
+                options = dict(support=support, anchors=anchors, camera=camera,
+                               movers=movers, grounds=grounds, trace=[])
+                # A failed interpolated leg swing must not undo the independently
+                # calibrated supports. Both candidates stay inside the compiler.
+                fitted = edits and bake(*args, flight, turns, **options)
+                if fitted or bake(*args, locked, turns, **options):
                     changes = motion.changes[root.name]
+                    if fitted:
+                        changes.update(edits)
                     if spread:
                         changes['spread_' + TAGS[10 - j][-1]] = list(spread)
                     changes['balance_' + TAGS[j][-1]] = list(keys)
@@ -306,7 +315,7 @@ def fit_balance(motion, scene, shot, objects, joints, camera, planted, fixed=())
                     for ob in movers.values():
                         motion.changes[ob.name]['camera_fit'] = list(keys)
                     return {root.name, *(ob.name for ob in movers.values())}
-                print('World support unchanged:', errors)
+                print('World support unchanged:', options['trace'])
         if not reverse:
             return set()
         changes = motion.changes[root.name]

@@ -397,6 +397,9 @@ def solve(scene, plan, cast, joints, cameras, timeline, *, motion=None):
             bridge_wrists(motion, scene, shot, objects, joints[start], fixed)
             for name, frames in bridge_rise(motion, scene, shot, objects, joints[start], planted).items():
                 motion.changes[name]['rise'] = frames
+            if len(joints[start]) > 1:
+                from motion_cast_holds import sync_cast
+                extended.update(sync_cast(motion, scene, shot, objects, joints[start], cameras[start], planted, fixed))
         for row in group:
             actor = row['name']
             if actor not in changes and actor not in touched and actor not in extended:
