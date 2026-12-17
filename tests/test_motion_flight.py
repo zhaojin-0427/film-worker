@@ -63,6 +63,22 @@ class FlightTests(unittest.TestCase):
         votes.append(((350, 213), (274, 105), False))
         self.assertIsNone(flight._goal(votes, *args))
 
+    def test_micro_pan_cannot_split_the_following_compressed_hold(self):
+        plane = np.random.default_rng(42).integers(25, 210, (90, 160), dtype=np.uint8)
+        rows, keys, views = [], {}, {}
+        for f in range(3):
+            gray = plane.copy()
+            gray[::3] += f
+            rows.append(dict(frame=f, luma=gray))
+            keys[f] = np.tile(np.eye(4), (10, 1, 1))
+            views[f] = np.eye(3, 4)
+            views[f][0, 3] = .01 if f else 0.
+        self.assertTrue(flight._same(rows[0]['luma'], rows[1]['luma'], .5))
+        self.assertFalse(flight._same(rows[0]['luma'], rows[2]['luma'], .5))
+        pictures = flight._pictures(rows, keys, views, 3)
+        self.assertEqual({f: [r['frame'] for r in g] for f, g in pictures.items()}, {0: [0], 1: [1, 2]})
+        self.assertEqual(len(flight._pictures(rows, keys, views, 2)), 3)
+
     def test_shin_requires_two_flanks_and_a_distinct_end(self):
         gray = np.full((90, 160), 200, np.uint8)
         for dark in (True, False):

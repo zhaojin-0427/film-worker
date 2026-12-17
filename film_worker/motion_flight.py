@@ -177,32 +177,40 @@ def _air(pose, j, matrix, target, ref, shapes, scale, floor, height):
             return trial
 
 
+def _pictures(rows, keys, views, release):
+    """Partition exact pose holds before pooling evidence from neighbouring views."""
+    groups = {}
+    for row in rows:
+        f = row['frame']
+        if (not groups or f == release or not _same_view(views[f], views[head])
+                or not np.allclose(keys[f], keys[head], rtol=1e-6, atol=5e-6)
+                or not _same(groups[head][0].get('luma'), row.get('luma'), .5)):
+            head = f
+            groups[head] = []
+        groups[head].append(row)
+    return groups
+
+
 def fit_flight(keys, matrices, anchors, rows, size, refs, tips, geometry, floor, support):
     """Share one rigid solution per identical camera and pose, including across lost detections."""
     shapes, scale = geometry
     views = {f: _view(m, anchors.transforms[f], size) for f, m in matrices.items()}
-    groups, observations = {}, {}
+    groups = _pictures(rows, keys, views, support.release)
     first = min(keys)
-    for row in rows:
-        f = row['frame']
-        images = {j: _pixels(views[f], _chain(keys[f], j, refs[j])) for j in (0, 2)}
-        # Share measurements through subpixel view changes, not the actual
-        # transforms. Each moving pose is solved in its own camera below.
-        if (f == first or f == support.release or not _same(sample.get('luma'), row.get('luma'), .5)
-                or any(np.max(abs(images[j] - origin[j])) > 1 for j in images)):
-            sample, origin, pool = row, images, []
+    observations, projections = {}, {}
+    for f, group in groups.items():
+        images = projections[f] = {j: _pixels(views[f], _chain(keys[f], j, refs[j])) for j in (0, 2)}
+        # A subpixel pan may share measurements, but never split a later
+        # exact hold when compression noise accumulates across the pan.
+        if (f == first or f == support.release or any(np.max(abs(images[j] - origin[j])) > 1 for j in images)
+                or not _same(sample.get('luma'), group[0].get('luma'), .5)):
+            sample, origin, pool = group[0], images, []
         if f < support.release:
-            pool.append(_observations(row, images, support, size))
-        if (row is sample or not _same_view(views[f], views[head])
-                or not np.allclose(keys[f], keys[head], rtol=1e-6, atol=5e-6)):
-            head = f
-            groups[head] = []
-            observations[head] = pool
-        groups[head].append(row)
+            pool.extend(_observations(row, images, support, size) for row in group)
+        observations[f] = pool
     revised, changes = dict(keys), defaultdict(list)
     for f, group in groups.items():
-        pose, matrix = keys[f], views[f]
-        images = {j: _pixels(matrix, _chain(pose, j, refs[j])) for j in (0, 2)}
+        pose, matrix, images = keys[f], views[f], projections[f]
         if not all(np.isfinite(image).all() for image in images.values()):
             continue
         for j in (0, 2):
