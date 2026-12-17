@@ -48,6 +48,7 @@ class FirstPassObservationsTest(unittest.TestCase):
         self.assertEqual(context['border_shift'], [[50, 55, 15, 5]])
         self.assertIn([58, '腕高于肩', 1, 'R'], context['observations'])
         self.assertIn(visual_plan.SOURCE_ACTIONS, prompt)
+        self.assertRegex(visual_plan.SOURCE_ACTIONS, r'分散[^。]*静景[^。]*近景承重关节[^。]*联合校准')
 
     def test_hand_to_head_support_keeps_projection_and_holds_in_one_short_request(self):
         self.worker.count = 8
@@ -62,8 +63,11 @@ class FirstPassObservationsTest(unittest.TestCase):
         self.assertIn(visual_plan.SOURCE_ACTIONS, prompt)
         self.assertRegex(prompt, r'anchor=0(?![.\d])')
         for cue in ('Rz·Ry·Rx', '脚底根→腰→颈→头顶', 'rot·torso·head', '掌在头哪侧', '自身L/R',
-                    '画面投影', '头顶触地与松手', '肘腕高差', '原片重复画格'):
+                    '画面投影', '头顶触地与松手', '各自承重期保持同一世界支点', '投影随机位变化',
+                    '共同承重时同时稳住两点', '松手即解除掌面约束', '肘腕高差', '原片重复画格'):
             self.assertIn(cue, visual_plan.SOURCE_ACTIONS)
+        self.assertRegex(visual_plan.SOURCE_ACTIONS, r'腕点[^。]*遮挡[^。]*存疑不贴地')
+        self.assertIn('勿把腕点压到地面', prompt)
         context = json.loads(prompt.split(visual_plan.SOURCE_MEASUREMENTS)[1])
         self.assertEqual(context['holds'], [[2, 4], [6, 8]])
 

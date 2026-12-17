@@ -6,6 +6,7 @@ if __package__:
     from .contact_cast import _contacts, _movable
     from .contact_math import TAGS, contacts
     from .contact_solver import _pose
+    from .motion_anchor import _head, dual_arm, lateral_offset
     from .rig_checks import PARENT
     from .support_cartwheel import _low
     from .support_handoff import _curves, _editable, _world
@@ -13,12 +14,21 @@ else:
     from contact_cast import _contacts, _movable
     from contact_math import TAGS, contacts
     from contact_solver import _pose
+    from motion_anchor import _head, dual_arm, lateral_offset
     from rig_checks import PARENT
     from support_cartwheel import _low
     from support_handoff import _curves, _editable, _world
 
 
 _STEPS = 24
+
+
+def _linear(ob, path, size):
+    curves = sorted((c for c in _curves(ob) if c.data_path == path), key=lambda c: c.array_index)
+    if ([c.array_index for c in curves] == list(range(size)) and all(
+            c.keyframe_points and all(p.interpolation == 'LINEAR' and not p.co.x % 1
+                                      for p in c.keyframe_points) for c in curves)):
+        return curves
 
 
 def _channels(actor):
@@ -35,10 +45,8 @@ def _channels(actor):
         if tag == 'root':
             paths['location'] = 3
         for path, size in paths.items():
-            curves = sorted((c for c in _curves(ob) if c.data_path == path), key=lambda c: c.array_index)
-            if ([c.array_index for c in curves] != list(range(size))
-                    or any(not c.keyframe_points or any(p.interpolation != 'LINEAR' or p.co.x % 1
-                           for p in c.keyframe_points) for c in curves)):
+            curves = _linear(ob, path, size)
+            if not curves:
                 return
             channels[tag if path == 'rotation_quaternion' else 'location'] = curves
     return channels
@@ -60,6 +68,10 @@ def _write(actor, channels, frames, keys, axes, saved):
         for tag, curves in channels.items():
             for c, value in zip(curves, values[tag]):
                 samples[c][f] = value
+    _commit(samples, saved)
+
+
+def _commit(samples, saved):
     # Leave original points in place to preserve key types and selection on rollback.
     for curve, values in samples.items():
         points = curve.keyframe_points
@@ -70,6 +82,55 @@ def _write(actor, channels, frames, keys, axes, saved):
         for f, value in values.items():
             points.insert(f, value, options={'FAST'}).interpolation = 'LINEAR'
         curve.update()
+
+
+def _camera_track(scene, camera, movers, joints, frames, anchors, saved):
+    """Write the shot camera and freely screen-keyed roots as one transaction."""
+    lens = _linear(camera.data, 'lens', 1)
+    animation = camera.data.animation_data
+    motion = camera.animation_data
+    if (not lens or not motion or not motion.action or camera.data.users != 1
+            or camera.data.type != 'PERSP' or camera.data.shift_x
+            or camera.data.shift_y or animation.drivers or animation.nla_tracks
+            or motion.drivers or motion.nla_tracks or camera.constraints or lens[0].modifiers
+            or lens[0].lock or lens[0].mute or camera.children):
+        raise ValueError('Camera optics are constrained')
+    # Blender may store object and lens channels in two slots of one action.
+    shared = motion.action == animation.action
+    if (shared and motion.action_slot_handle == animation.action_slot_handle
+            or any(track.action.users != 1 + shared for track in (motion, animation))):
+        raise ValueError('Camera action has external users')
+    tracks = {}
+    centers = {ob: joints[name]['torso'] for name, ob in movers.items()}
+    for ob in [camera, *movers.values()]:
+        location = _linear(ob, 'location', 3)
+        rotation = _linear(ob, 'rotation_quaternion', 4)
+        if (not location or not rotation or ob.parent or (ob != camera and not _editable(ob))
+                or any(c.lock or c.mute or c.modifiers for c in location + rotation) or any(ob.lock_location)
+                or ob.rotation_mode != 'QUATERNION' or any(ob.lock_rotation) or ob.lock_rotation_w):
+            raise ValueError('Constrained transform in camera calibration')
+        tracks[ob] = location + rotation
+    samples = {c: {} for curves in tracks.values() for c in curves}
+    samples[lens[0]] = {}
+    previous = {}
+    for f in frames:
+        scene.frame_set(f)
+        turn, shift, zoom, depth = anchors.transforms[f]
+        samples[lens[0]][f] = camera.data.lens * (1 + zoom)
+        for ob, curves in tracks.items():
+            position = turn @ np.asarray(ob.location) + shift
+            q = Matrix(turn).to_quaternion() @ ob.rotation_quaternion.normalized()
+            q.make_compatible(previous.get(ob, ob.rotation_quaternion))
+            previous[ob] = q
+            if ob == camera:
+                position += np.asarray(q.to_matrix())[:, 2] * depth * zoom
+            else:
+                hip = np.asarray(centers[ob].matrix_world)[:3, 3]
+                position += turn @ lateral_offset(np.asarray(camera.matrix_world), hip, zoom, depth)
+            for curve, value in zip(curves, (*position, *q)):
+                samples[curve][f] = value
+    _commit(samples, saved)
+    return {name: tracks[ob][2] for name, ob in movers.items()}
 
 
 def _rollback(saved):
@@ -84,35 +145,82 @@ def _rollback(saved):
         curve.update()
 
 
-def _bridge(scene, parts, shapes, scale, floor, height, frames):
-    # Sample the actual rotating meshes before adding any height keys. Keep only
-    # the bends needed to follow their lower envelope within 0.2 mm.
+def _overlap(scene, parts, shapes, scale, floor, channels, anchors):
+    # Interpolating a folded arm in local space can separate the two supports.
+    # Close the chain before fitting the root path, using the same rigid IK.
+    samples = []
+    j = anchors.j
+    for tick in range(anchors.head_on * _STEPS, anchors.last_hand * _STEPS, 4):
+        f, sub = divmod(tick, _STEPS)
+        if not sub:
+            continue
+        scene.frame_set(f, subframe=sub / _STEPS)
+        pose = _pose(parts)
+        low = _low(pose, shapes, floor)
+        offset = _head(pose, anchors.center) + anchors.delta(pose, f) - anchors.head
+        if np.linalg.norm(offset) < .00015 and abs(low[j + 1] - low[9]) < .0002:
+            continue
+        pose[:, 2, 3] += .0005 - low[9]
+        pose = dual_arm(pose, anchors, shapes, scale, floor)
+        if pose is None:
+            raise ValueError('Dual support out of reach')
+        for i, parent in ((j, 8), (j + 1, j)):
+            tag = TAGS[i]
+            q = Matrix(pose[parent, :3, :3].T @ pose[i, :3, :3]).to_quaternion()
+            q.make_compatible(parts[tag].rotation_quaternion)
+            samples.extend((c, tick / _STEPS, v) for c, v in zip(channels[tag], q))
+    for curve, t, value in samples:
+        curve.keyframe_points.insert(t, value, options={'FAST'}).interpolation = 'LINEAR'
+    for curve in {c for c, _, _ in samples}:
+        curve.update()
+
+
+def _sparse(curve, f, path):
+    pending = [(0, _STEPS)]
+    samples = {}
+    while pending:
+        left, right = pending.pop()
+        line = np.linspace(path[left], path[right], right - left + 1)
+        error = np.abs(path[left:right + 1] - line)
+        if error.max() <= .0002:
+            continue
+        i = left + int(error.argmax())
+        t = f + i / _STEPS
+        samples[t] = curve.evaluate(t) + path[i]
+        pending.extend(((left, i), (i, right)))
+    for t, value in sorted(samples.items()):
+        curve.keyframe_points.insert(t, value, options={'FAST'}).interpolation = 'LINEAR'
+    if samples:
+        curve.update()
+
+
+def _bridge(scene, parts, shapes, scale, floor, location, frames, anchors, floors):
+    # Sample before writing any keys. Retain just the bends needed to follow
+    # each component of the support path within 0.2 mm.
     for f in frames[:-1]:
-        delta = np.zeros(_STEPS + 1)
+        delta = np.zeros((3, _STEPS + 1))
+        lifts = {c: np.zeros(_STEPS + 1) for c in floors}
         for i in range(1, _STEPS):
             scene.frame_set(f, subframe=i / _STEPS)
-            delta[i] = .0005 - _low(_pose(parts), shapes, floor).min()
-            if not abs(delta[i]) <= .10 * scale:
-                raise ValueError('Support path exceeds the height correction range')
-        pending = [(0, _STEPS)]
-        samples = {}
-        while pending:
-            left, right = pending.pop()
-            line = np.linspace(delta[left], delta[right], right - left + 1)
-            error = np.abs(delta[left:right + 1] - line)
-            if error.max() <= .0002:
-                continue
-            i = left + int(error.argmax())
-            t = f + i / _STEPS
-            samples[t] = height.evaluate(t) + delta[i]
-            pending.extend(((left, i), (i, right)))
-        for t, value in sorted(samples.items()):
-            height.keyframe_points.insert(t, value, options={'FAST'}).interpolation = 'LINEAR'
-        if samples:
-            height.update()
+            pose = _pose(parts)
+            delta[2, i] = .0005 - _low(pose, shapes, floor).min()
+            if anchors:
+                delta[:2, i] = anchors.delta(pose, f + i / _STEPS)
+            for c, (limbs, meshes, ground) in floors.items():
+                gap = _low(_pose(limbs), meshes, ground).min()
+                if gap < 0:
+                    lifts[c][i] = .0003 - gap
+        if not np.abs(delta).max() <= .10 * scale:
+            raise ValueError('Support path exceeds the correction range')
+        for curve, path in lifts.items():
+            if not path.max() <= .025 * scale:
+                raise ValueError('Mover lost floor contact')
+            _sparse(curve, f, path)
+        for curve, path in zip(location, delta):
+            _sparse(curve, f, path)
 
 
-def _verify(scene, joints, a, geometry, root, floor, frames, keys, axes, support):
+def _verify(scene, joints, a, geometry, root, floor, frames, keys, axes, support, anchors, movers, grounds):
     shapes, scale = geometry[a]
     if support:
         palm = support.j + 1
@@ -140,17 +248,25 @@ def _verify(scene, joints, a, geometry, root, floor, frames, keys, axes, support
                 return dict(kind='palm', frame=t)
             if t >= support.release and gap[9] > .004 * scale:
                 return dict(kind='head', frame=t)
+        if anchors:
+            if np.linalg.norm(anchors.delta(pose, t)) > .0004 * scale:
+                return dict(kind='horizontal', frame=t)
+            if t >= anchors.head_on and (gap[9] > .002 * scale or
+                    np.linalg.norm(_head(pose, anchors.center) - anchors.head) > .001 * scale):
+                return dict(kind='overlap', frame=t)
         hits = contacts(shapes, pose, .0001 * scale)
         if hits:
             (i, j), depth = max(hits.items(), key=lambda item: item[1])
             return dict(kind='self', frame=t, parts=[TAGS[i], TAGS[j]], depth_m=depth)
+        cast = {a: world}
         for b, parts in joints.items():
             if b != a:
-                other = _world(geometry[b][0], _pose(parts), range(len(TAGS)))
-                hit = next(_contacts({a: world, b: other}), None)
-                if hit:
-                    _, _, i, j, depth, _ = hit
-                    return dict(kind='cast', frame=t, other=b, parts=[TAGS[i], TAGS[j]], depth_m=float(depth))
+                cast[b] = _world(geometry[b][0], _pose(parts), range(len(TAGS)))
+                if b in grounds and cast[b][1][:, 2].min() < grounds[b] - .0001:
+                    return dict(kind='ground', frame=t, other=b)
+        for x, y, i, j, depth, _ in _contacts(cast):
+            if x == a or x in movers or y in movers:
+                return dict(kind='cast', frame=t, other=y, parts=[TAGS[i], TAGS[j]], depth_m=float(depth))
 
 
 def _invalid(frames, keys, axes, floor):
@@ -167,7 +283,8 @@ def _invalid(frames, keys, axes, floor):
         return dict(kind='range', frame=min(extra))
 
 
-def bake(scene, shot, joints, a, geometry, root, floor, keys, axes, *, support=None, trace=None) -> bool:
+def bake(scene, shot, joints, a, geometry, root, floor, keys, axes, *, support=None, trace=None,
+         anchors=None, camera=None, movers=None, grounds=None) -> bool:
     """Commit only a complete, clear shot. Restore sparse channels and playhead on failure."""
     current, sub = scene.frame_current, scene.frame_subframe
     saved = {}
@@ -182,8 +299,14 @@ def bake(scene, shot, joints, a, geometry, root, floor, keys, axes, *, support=N
         if not failure:
             scene.frame_set(frames.start)
             _write(actor, channels, frames, keys, axes, saved)
-            _bridge(scene, parts, *geometry[a], floor, channels['location'][2], frames)
-            failure = _verify(scene, joints, a, geometry, root, floor, frames, keys, axes, support)
+            floors = {}
+            if anchors:
+                heights = _camera_track(scene, camera, movers or {}, joints, frames, anchors, saved)
+                floors = {heights[b]: (joints[b], geometry[b][0], z) for b, z in (grounds or {}).items()}
+                _overlap(scene, parts, *geometry[a], floor, channels, anchors)
+            _bridge(scene, parts, *geometry[a], floor, channels['location'], frames, anchors, floors)
+            failure = _verify(scene, joints, a, geometry, root, floor, frames, keys, axes, support,
+                              anchors, movers or {}, grounds or {})
             if not failure:
                 saved.clear()
                 return True

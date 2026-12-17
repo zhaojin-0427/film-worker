@@ -1,8 +1,9 @@
-"""Resolve a reversed lateral entry into an observed hand-to-head balance."""
+"""Resolve pitch, support changes and camera motion in a lateral hand-to-head balance."""
 import numpy as np
 
 if __package__:
     from .contact_math import TAGS, _rotations, clear_poses, contacts, moved
+    from .motion_anchor import calibrate
     from .motion_fit import CHAINS, _camera, _chain, _pixels, _projection, _same_view
     from .motion_limb_fit import fit_limb
     from .support_balance_evidence import evidence
@@ -10,6 +11,7 @@ if __package__:
     from .support_inversion import _anchor, _plant
 else:
     from contact_math import TAGS, _rotations, clear_poses, contacts, moved
+    from motion_anchor import calibrate
     from motion_fit import CHAINS, _camera, _chain, _pixels, _projection, _same_view
     from motion_limb_fit import fit_limb
     from support_balance_evidence import evidence
@@ -200,6 +202,26 @@ def _candidate(motion, shot, objects, joints, fixed, planted):
             yield a
 
 
+def _cast(motion, shot, objects, joints, a, planted, fixed):
+    from contact_cast import _movable
+
+    movers, stationary = {}, []
+    for name, parts in joints.items():
+        if name == a:
+            continue
+        ob = objects[name]
+        track = shot['tracks'][name]
+        if len(track) == 1:
+            head = np.asarray(parts['head'].matrix_world)
+            stationary.append(head[:3, :3] @ motion.centers[name] + head[:3, 3])
+        elif (ob.name not in fixed and not planted[ob.name] and _movable(dict(parts, root=ob))
+              and sum('uv' in key for key in track) >= 2 and not any('at' in key for key in track)):
+            movers[name] = ob
+        else:
+            return
+    return movers, np.asarray(stationary)
+
+
 def fit_balance(motion, scene, shot, objects, joints, camera, planted, fixed=()):
     """Reject an ambiguous cast or a partial transfer before touching any F-curves."""
     from contact_solver import _pose
@@ -222,17 +244,26 @@ def fit_balance(motion, scene, shot, objects, joints, camera, planted, fixed=())
     first, last = shot['start'], shot['end']
     original, sub = scene.frame_current, scene.frame_subframe
     poses, matrices, axes = {}, {}, {}
+    reverse = False
     try:
         for f in range(first, last + 1):
             scene.frame_set(f)
             source = _pose(parts)
             matrix = matrices[f] = _camera(scene, camera, motion.size)
-            frame = _pitch(source, np.asarray(root.rotation_quaternion.to_matrix()), np.asarray(root.location))
-            if frame is None:
-                return set()
-            pose, axes[f] = frame
-            if f == first and not _match(source, pose, matrix, refs, center, support.opening, height):
-                return set()
+            axis = np.asarray(root.rotation_quaternion.to_matrix())
+            if f == first or reverse:
+                frame = _pitch(source, axis, np.asarray(root.location))
+                if frame is None:
+                    return set()
+                if f == first:
+                    reverse = _match(source, frame[0], matrix, refs, center, support.opening, height)
+                    if not reverse:
+                        image = _projection(matrix, source, refs, center)
+                        names = ('nose', 'left_hip', 'right_hip', 'left_shoulder', 'right_shoulder')
+                        if any(k not in image or np.linalg.norm(image[k] - np.array(support.opening[k]))
+                               > .14 * height for k in names):
+                            return set()
+            pose, axes[f] = frame if reverse else (source, axis)
             if f >= support.release - 1:
                 point = pose[9, :3, :3] @ center + pose[9, :3, 3]
                 if (pose[8, 2, 3] - point[2] < .45 * scale
@@ -241,6 +272,11 @@ def fit_balance(motion, scene, shot, objects, joints, camera, planted, fixed=())
             poses[f] = pose
         j = support.j
         tips = {k: _tip(parts[TAGS[k + 1]]) for k in (j, j - 4)}
+        if not reverse:
+            # Leave an already stable authored plant and its camera intact.
+            xy = [_chain(p, j, tips[j])[2, :2] for f, p in poses.items() if f < support.release]
+            if np.linalg.norm(np.subtract(xy, xy[0]), axis=1).max() <= .025 * scale:
+                return set()
         keys = _solve(poses, matrices, support, motion.geometry[a], floor, tips, refs[j], center, height)
         if not keys:
             return set()
@@ -248,11 +284,37 @@ def fit_balance(motion, scene, shot, objects, joints, camera, planted, fixed=())
         # A secondary arm sweep may collide between two clear poses. Preserve
         # the load-bearing solution if the optional sweep has to be discarded.
         args = scene, shot, joints, a, motion.geometry, root, floor
+        scene.frame_set(first)
+        cast = _cast(motion, shot, objects, joints, a, planted, fixed)
+        if cast is not None:
+            movers, stationary = cast
+            calibrated = calibrate(keys | spread, axes, matrices, support, motion.geometry[a], floor,
+                                   tips[j], center, motion.shot_rows, motion.size, stationary)
+            if calibrated:
+                locked, turns, anchors = calibrated
+                grounds = {b: motion.links[b].ground['z'] for b in movers
+                           if motion.links[b].ground.get('source') == 'explicit'}
+                errors = []
+                if bake(*args, locked, turns, support=support, anchors=anchors, camera=camera,
+                        movers=movers, grounds=grounds, trace=errors):
+                    changes = motion.changes[root.name]
+                    if spread:
+                        changes['spread_' + TAGS[10 - j][-1]] = list(spread)
+                    changes['balance_' + TAGS[j][-1]] = list(keys)
+                    changes['anchor_' + TAGS[j][-1]] = list(range(first, anchors.last_hand + 1))
+                    changes['anchor_head'] = list(range(anchors.head_on, last + 1))
+                    for ob in movers.values():
+                        motion.changes[ob.name]['camera_fit'] = list(keys)
+                    return {root.name, *(ob.name for ob in movers.values())}
+                print('World support unchanged:', errors)
+        if not reverse:
+            return set()
+        changes = motion.changes[root.name]
         if spread and bake(*args, keys | spread, axes, support=support):
-            motion.changes[root.name]['spread_' + TAGS[10 - j][-1]] = list(spread)
+            changes['spread_' + TAGS[10 - j][-1]] = list(spread)
         elif not bake(*args, keys, axes, support=support):
             return set()
-        motion.changes[root.name]['balance_' + TAGS[j][-1]] = list(keys)
+        changes['balance_' + TAGS[j][-1]] = list(keys)
         return {root.name}
     finally:
         scene.frame_set(original, subframe=sub)
