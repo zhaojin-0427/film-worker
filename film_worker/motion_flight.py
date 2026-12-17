@@ -6,6 +6,7 @@ import numpy as np
 if __package__:
     from .contact_math import TAGS, contacts, moved
     from .motion_cast_holds import _same
+    from .motion_depth import fit_depth
     from .motion_fit import CHAINS, _chain, _observed, _pixels, _same_view
     from .motion_limb_fit import fit_limb
     from .support_cartwheel import _bend, _low
@@ -13,6 +14,7 @@ if __package__:
 else:
     from contact_math import TAGS, contacts, moved
     from motion_cast_holds import _same
+    from motion_depth import fit_depth
     from motion_fit import CHAINS, _chain, _observed, _pixels, _same_view
     from motion_limb_fit import fit_limb
     from support_cartwheel import _bend, _low
@@ -117,6 +119,42 @@ def _observations(row, images, support, size):
     return votes
 
 
+def _knee(gray, ankle, estimate, size):
+    """Follow a raised shin to a sustained tone change where it enters the thigh."""
+    if gray is None or min(gray.shape) < 48 or ankle[1] > estimate[1] - .08 * size[1]:
+        return estimate
+    h, w = gray.shape
+    step = np.array(size) / [w, h]
+    x, y = np.rint(ankle / step - .5).astype(int)
+    gap = round(.06 * h)
+    t = np.arange(min(round(.30 * h), h - y))
+    if y < 0 or len(t) < round(.11 * h) + 3:
+        return estimate
+    paths = x + np.rint(np.linspace(-.9, .9, 37)[:, None] * t).astype(int)
+    paths = paths[((paths > gap) & (paths < w - gap - 1)).all(axis=1)]
+    if not len(paths):
+        return estimate
+    pixels = gray.astype(float)
+    smooth = (pixels + np.roll(pixels, 1, 1) + np.roll(pixels, -1, 1)) / 3
+    center = smooth[y + t, paths]
+    a, b = smooth[y + t, paths - gap] - center, smooth[y + t, paths + gap] - center
+    contrast = np.where(a * b > 0, np.sign(a) * np.minimum(abs(a), abs(b)), 0.)
+    best, knee = 40., estimate
+    for n in range(round(.11 * h), len(t) - 2):
+        strip = np.clip(contrast[:, 1:n - 1], -70, 70)
+        mean = strip.mean(1)
+        sign = np.sign(mean)
+        edge = sign * (center[:, n - 3:n] - center[:, n:n + 3]).mean(1)
+        score = abs(mean) + .4 * edge - 1.5 * abs(n - .18 * h)
+        score[(edge < 25) | ((sign[:, None] * strip > 14).mean(1) < .6)] = 0.
+        i = score.argmax()
+        if score[i] > best:
+            point = (np.array([paths[i, n], y + n + 1]) + .5) * step
+            if np.linalg.norm(point - estimate) < .13 * size[1]:
+                best, knee = score[i], point
+    return knee
+
+
 def _goal(votes, image, other, gray, size):
     h = size[1]
     ankles = [v[1] for v in votes if v[1]]
@@ -129,13 +167,16 @@ def _goal(votes, image, other, gray, size):
         if not knees:
             if np.linalg.norm(ankle - image[2]) > .09 * h:
                 return
-            knee = image[1] + .5 * (ankle - image[2])
+            knee = _knee(gray, ankle, image[1] + .5 * (ankle - image[2]), size)
+            if np.linalg.norm(knee - other[1]) <= np.linalg.norm(knee - image[1]):
+                return
         else:
             knee = np.median(knees, axis=0)
         return np.array([knee, ankle]), not any(v[2] for v in votes)
     outline = _outline(gray, image, size)
     if outline is None:
         return
+    outline[0] = _knee(gray, outline[1], outline[0], size)
     distance = np.linalg.norm(outline - image[1:], axis=1)
     if (distance.max() < .20 * h and np.linalg.norm(outline - other[1:], axis=1).mean()
             > distance.mean() + .06 * h and all(np.linalg.norm(outline[0] - v[0]) < .09 * h for v in votes)):
@@ -197,7 +238,7 @@ def fit_flight(keys, matrices, anchors, rows, size, refs, tips, geometry, floor,
     views = {f: _view(m, anchors.transforms[f], size) for f, m in matrices.items()}
     groups = _pictures(rows, keys, views, support.release)
     first = min(keys)
-    observations, projections = {}, {}
+    observations, projections, shared = {}, {}, []
     for f, group in groups.items():
         images = projections[f] = {j: _pixels(views[f], _chain(keys[f], j, refs[j])) for j in (0, 2)}
         # A subpixel pan may share measurements, but never split a later
@@ -207,8 +248,10 @@ def fit_flight(keys, matrices, anchors, rows, size, refs, tips, geometry, floor,
             sample, origin, pool = group[0], images, []
         if f < support.release:
             pool.extend(_observations(row, images, support, size) for row in group)
+        shared.append(sample is not group[0])
         observations[f] = pool
     revised, changes = dict(keys), defaultdict(list)
+    targets = {0: {}, 2: {}}
     for f, group in groups.items():
         pose, matrix, images = keys[f], views[f], projections[f]
         if not all(np.isfinite(image).all() for image in images.values()):
@@ -229,9 +272,15 @@ def fit_flight(keys, matrices, anchors, rows, size, refs, tips, geometry, floor,
                 continue
             if trial is not None:
                 pose = trial
+                if inferred and gap > .025 * scale:
+                    targets[j][f] = target
                 for r in group:
                     revised[r['frame']] = pose
                     changes['flight_' + TAGS[j][-1]].append(r['frame'])
                     if inferred:
                         changes['inferred_leg_' + TAGS[j][-1]].append(r['frame'])
+    for j in (0, 2):
+        changed = fit_depth(keys, revised, groups, views, targets[j], shared, j, refs[j], size[1], geometry, floor)
+        if changed:
+            changes['depth_' + TAGS[j][-1]] = changed
     return revised, changes

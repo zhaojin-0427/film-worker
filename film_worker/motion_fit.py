@@ -9,11 +9,11 @@ import numpy as np
 if __package__:
     from .contact_math import TAGS, _rotations, moved
     from .motion_limb_fit import fit_limb
-    from .motion_pairing import pair_tracks
+    from .motion_pairing import CORE, SEED_COST, _candidates, pair_tracks
 else:
     from contact_math import TAGS, _rotations, moved
     from motion_limb_fit import fit_limb
-    from motion_pairing import pair_tracks
+    from motion_pairing import CORE, SEED_COST, _candidates, pair_tracks
 
 
 # Match COCO landmarks, not the ends of the hand/foot meshes. The original
@@ -52,14 +52,23 @@ def _same_view(m, n):
             and np.allclose(m[2], n[2], atol=3e-6, rtol=1e-6))
 
 
-def _fit_groups(repeats, poses, matrices, a, j):
+def _fit_groups(repeats, poses, matrices, a, j, *, inferred=False):
     """Only the first picture may drive an unchanged chain, even if a tip disappears."""
     groups = {}
     for f, head in repeats.items():
         if f in poses and head in poses:
             base = poses[head][a][j:j + 2]
-            if (not _same_view(matrices[head], matrices[f])
-                    or not np.allclose(base, poses[f][a][j:j + 2], atol=4e-6, rtol=1e-6)):
+            current = poses[f][a][j:j + 2]
+            if not _same_view(matrices[head], matrices[f]):
+                continue
+            # Sub-millimetre floor adjustments can translate a held chain.
+            # Share the inferred rotation only if both parts moved together.
+            if inferred:
+                shift = current[0, :3, 3] - base[0, :3, 3]
+                if np.linalg.norm(shift) <= .0005:
+                    current = current.copy()
+                    current[:, :3, 3] -= shift
+            if not np.allclose(base, current, atol=4e-6, rtol=1e-6):
                 continue
         groups.setdefault(head, [head]).append(f)
         groups[f] = ()
@@ -221,12 +230,15 @@ def _targets(rows, pairs, size, locked, occupied, projected=None, held=(), radii
     return tracks
 
 
-def _bridge_gap(observed, draft, times, names, size, anchors):
+def _bridge_gap(observed, draft, times, names, size, anchors, *, extended=False):
     """Carry the observed offsets along the draft arc, including a hidden apex."""
     _, left, right, _ = anchors
     residual = np.stack([observed[f] - draft[f] for f in anchors])
     if (np.linalg.norm(residual, axis=2).max() > .15 * min(size) or
             np.linalg.norm(np.diff(residual, axis=0), axis=2).max() > .09 * min(size)):
+        return {}
+    # Opposing tip corrections do not locate the reversal inside a long gap.
+    if extended and residual[1, 1] @ residual[2, 1] < 0:
         return {}
     gap = {}
     for f in range(left + 1, right):
@@ -241,10 +253,92 @@ def _bridge_gap(observed, draft, times, names, size, anchors):
     return gap
 
 
-def _occluded(rows, pairs, projected, size, key, values, occupied, bottom, planted, fps):
-    """Bridge short losses of a free chain between two pairs of complete observations."""
+def _overlap(torso, other, limit):
+    # Compare unordered shoulders and hips. A crossing actor may be facing
+    # the opposite direction or have swapped anatomical labels.
+    for start in (0, 2):
+        points = [other.get(k) for k in CORE[start + 1:start + 3] if other.get(k) is not None]
+        roots = torso[start:start + 2]
+        if any(math.dist(p, q) < limit for p in points for q in roots):
+            return True
+        if len(points) == 2 and math.dist(np.mean(points, axis=0), roots.mean(0)) < limit:
+            return True
+    return False
+
+
+def _continuous_cast(window, pairs, projected, size, actor, identity, successor, left, right, *, translated=False):
+    """Require independent torso matches on both sides. Never create a source ID."""
+    previous = offset = None
+    for row in window:
+        f = row['frame']
+        cast = projected.get(f, {})
+        image = cast.get(actor, {})
+        if not all(k in image and all(0 <= x < bound for x, bound in zip(image[k], size)) for k in CORE[1:]):
+            return False
+        torso = np.array([image[k] for k in CORE[1:]])
+        length = np.linalg.norm(torso[:2].mean(0) - torso[2:].mean(0))
+        if length < 12 or (previous is not None and np.linalg.norm(torso - previous, axis=1).max() > .6 * length):
+            return False
+        previous = torso
+        track = pairs[f].get(actor)
+        if row.get('repeat_previous') and f > window[0]['frame'] and track != pairs[f - 1].get(actor):
+            return False
+        if track is None:
+            if not left < f < right:
+                return False
+            # A nearby unmatched detection or a crossing cast member could be
+            # a tracker conflict. Only a genuine disappearance is bridgeable.
+            for person in row['people']:
+                box = person.get('box')
+                if box and any(box[0] <= x <= box[2] and box[1] <= y <= box[3] for x, y in torso):
+                    return False
+                points = {k: _observed(person, k, size, .45) for k in CORE[1:]}
+                if person['id'] in (identity, successor) or _overlap(torso, points, .5 * length):
+                    return False
+            if any(a != actor and _overlap(torso, other, .4 * length) for a, other in cast.items()):
+                return False
+            continue
+        if track != (identity if f < right else successor):
+            return False
+        if _candidates(row, cast, *size).get((actor, track), math.inf) > SEED_COST:
+            return False
+        person = next(p for p in row['people'] if p['id'] == track)
+        points = [_observed(person, k, size, .50) for k in CORE[1:]]
+        if not all(points):
+            return False
+        delta = np.subtract(points, torso)
+        # Only the original, pre-support projection measures source drift
+        # when a verified whole-body translation accounts for the difference.
+        if (np.linalg.norm(delta, axis=1).max() > .55 * length or
+                not translated and offset is not None and np.linalg.norm(delta - offset, axis=1).max() > .35 * length):
+            return False
+        offset = delta
+    return True
+
+
+def _before_support(window, before, projected, actor, names, size):
+    """Recover the original free-arm arc only under a common body translation."""
+    reference = {}
+    for row in window:
+        f = row['frame']
+        base = before.get(f, {}).get(actor, {})
+        current = projected.get(f, {}).get(actor, {})
+        if not all(k in base and k in current for k in (*CORE[1:], *names)):
+            return {}
+        shift = np.array([np.subtract(current[k], base[k]) for k in (*CORE[1:], *names)])
+        # A change in bend, scale or heading invalidates the original arc.
+        if (np.linalg.norm(shift, axis=1).max() > .09 * min(size) or
+                np.linalg.norm(shift - shift[:4].mean(0), axis=1).max() > .01 * min(size)):
+            return {}
+        reference[f] = np.array([base[k] for k in names])
+    return reference
+
+
+def _occluded(rows, pairs, projected, size, key, values, occupied, bottom, planted, fps, tracks=None, initial=None):
+    """Bridge a free chain between two pairs of complete observations in one shot."""
     actor, j, shot, identity = key
     root, middle, tip = CHAINS[j]
+    names = middle, tip
     opposite = CHAINS[j ^ 2][0]
     start = rows[0]['frame']
     # Count each repeated picture once. The physical gap still includes
@@ -256,53 +350,108 @@ def _occluded(rows, pairs, projected, size, key, values, occupied, bottom, plant
         heads[f] = head
         ends[head] = f
         times[f] = row.get('time_s', f / fps) if f == head else times[head]
-    anchors = {f for f, (mid, _) in values.items() if mid}
+    # Only the preceding track owns a gap. Keep direct observations and the
+    # global pairing table separate, even after a confirmed tracker restart.
+    direct = values.copy()
+    for other, points in (tracks or {}).items():
+        if other[:3] == key[:3] and other != key:
+            direct.update(points)
+    anchors = {f for f, (mid, _) in direct.items() if mid}
     inferred = {}
     for left, right in pairwise(sorted(anchors)):
-        if not (1 <= right - left - 1 <= .15 * fps and heads[left + 1] == left + 1 and heads[right] == right):
+        missing = right - left - 1
+        if not (left in values and 1 <= missing <= .5 * fps and heads[left + 1] == left + 1 and heads[right] == right):
             continue
         prior, following = heads[left] - 1, ends[right] + 1
         if prior not in anchors or following not in anchors:
             continue
         window = rows[prior - start:following + 1 - start]
-        if (not 0 < times[right] - times[left + 1] <= .15 + 1e-6
-                or any(not times[f] > times[f - 1] for f in range(left + 1, right + 1) if heads[f] == f)):
+        duration = times[right] - times[left + 1]
+        if (not 0 < duration <= .5 + 1e-6 or len(window) != following - prior + 1
+                or any(row['frame'] != f or row.get('shot') != shot or row.get('excluded')
+                       for f, row in enumerate(window, prior))
+                or any(not times[f] > times[f - 1] for f in range(heads[left], following + 1) if heads[f] == f)):
             continue
+        successor = pairs[right].get(actor)
+        extended = (missing > .15 * fps or duration > .15 + 1e-6 or successor != identity
+                    or any(actor not in pairs[f] for f in range(left + 1, right)))
+        if successor != identity and any(
+                (p['id'] == identity and row['frame'] >= right) or (p['id'] == successor and row['frame'] < right)
+                for row in rows if row.get('shot') == shot for p in row['people']):
+            continue
+        base = {}
+        if extended:
+            bounds = size, actor, identity, successor, left, right
+            if initial:
+                before, matches = initial
+                if any(matches[r['frame']].get(actor) != pairs[r['frame']].get(actor) for r in window):
+                    continue
+                if j >= 4:
+                    base = _before_support(window, before, projected, actor, names, size)
+                    if base and not _continuous_cast(window, pairs, before, *bounds):
+                        continue
+            if not _continuous_cast(window, pairs, projected, *bounds, translated=bool(base)):
+                continue
         observed, draft = {}, {}
         for row in window:
             f = row['frame']
-            if (row.get('shot') != shot or pairs[f].get(actor) != identity or row.get('excluded')
+            track = pairs[f].get(actor)
+            if ((not extended and track != identity)
                     or (actor, j) in occupied.get(f, ()) or bottom[f - start] < .02
                     or j < 4 and (f in planted or f - 1 in planted)):
                 break
-            person = next(p for p in row['people'] if p['id'] == identity)
-            if j < 4 and person.get('foot_state', {}).get(tip) in ('support_candidate', 'slide_candidate'):
+            person = next((p for p in row['people'] if p['id'] == track), None)
+            if j < 4 and person and person.get('foot_state', {}).get(tip) in ('support_candidate', 'slide_candidate'):
                 break
-            image = projected[f][actor]
-            origin = _observed(person, root, size, .55)
-            other = _observed(person, opposite, size, .55)
-            if (not origin or not other or not {root, opposite, middle, tip} <= image.keys()
+            image = projected.get(f, {}).get(actor, {})
+            if not {root, opposite, middle, tip} <= image.keys():
+                break
+            origin = _observed(person, root, size, .55) if person else image[root]
+            other = _observed(person, opposite, size, .55) if person else image[opposite]
+            if (not origin or not other
                     or np.subtract(origin, other) @ np.subtract(image[root], image[opposite]) < (.03 * min(size))**2):
                 break
             draft[f] = np.array([image[middle], image[tip]])
             if left < f < right:
                 # A rejected direct point (weak, stationary foot or outlier) is not an occlusion.
-                points = (_observed(person, middle, size, .55), values.get(f, (None, None))[1])
-                if any(p is None and person['joints'].get(k, {}).get('source') == 'pose'
-                       for k, p in zip((middle, tip), points)):
+                points = (_observed(person, middle, size, .55) if person else None, direct.get(f, (None, None))[1])
+                if person and any(p is None and person['joints'].get(k, {}).get('source') == 'pose'
+                                  for k, p in zip((middle, tip), points)):
                     break
                 observed[f] = points
                 if heads[f] != f and (np.linalg.norm(draft[f] - draft[heads[f]]) > .01 * min(size)
                                       or points != observed[heads[f]]):
                     break
-            elif f in anchors and _observed(person, middle, size) and _observed(person, tip, size):
-                observed[f] = values[f]
+            elif person and f in anchors and _observed(person, middle, size) and _observed(person, tip, size):
+                observed[f] = direct[f]
             else:
                 break
         else:
-            inferred.update(_bridge_gap(observed, draft, times, (middle, tip), size,
-                                        (prior, left, right, following)))
+            edges = prior, left, right, following
+            gap = _bridge_gap(observed, base or draft, times, names, size, edges, extended=extended)
+            # Bound both the measured and inferred corrections against the
+            # supported pose that will actually be fitted and collision tested.
+            if base and (any(np.linalg.norm(observed[f] - draft[f], axis=1).max() > .15 * min(size) for f in edges)
+                         or any(np.linalg.norm(goal - draft[f], axis=1).max() > .15 * min(size)
+                                for f, (goal, _) in gap.items())):
+                continue
+            inferred.update(gap)
     return inferred
+
+
+def _empty_rows(rows, fps):
+    """Bound detector dropouts identically before and after support correction."""
+    empty = []
+    visible = (i for i, row in enumerate(rows) if row['people'] and not row.get('excluded'))
+    for left, right in pairwise(visible):
+        if not 1 <= right - left - 1 <= .5 * fps:
+            continue
+        first, after = rows[left + 1], rows[right]
+        elapsed = after.get('time_s', after['frame'] / fps) - first.get('time_s', first['frame'] / fps)
+        if 0 < elapsed <= .5 + 1e-6 and all(not r.get('excluded') and r.get('shot') == rows[left].get('shot')
+                                          for r in rows[left + 1:right + 1]):
+            empty.extend(rows[left + 1:right])
+    return empty
 
 
 def _support_pose(row, identity, before, after, size):
@@ -481,6 +630,7 @@ class SourceMotion:
                      for name, spec in definitions.items() if spec['kind'] == 'actor'}
         self.count = 0
         self.frames = set()
+        self.initial_cast = None
         self.changes = defaultdict(lambda: defaultdict(list))
         self.inferred = defaultdict(lambda: defaultdict(list))
 
@@ -492,13 +642,13 @@ class SourceMotion:
             report['inferred'] = self.inferred
         return report
 
-    def _sample(self, scene, rows, joints, camera):
+    def _sample(self, scene, rows, joints, camera, *, include_empty=False):
         from contact_solver import _pose
 
         poses, matrices, projected = {}, {}, {}
         for row in rows:
             f = row['frame']
-            if row.get('excluded') or not row['people']:
+            if row.get('excluded') or (not include_empty and not row['people']):
                 continue
             scene.frame_set(f)
             matrices[f] = _camera(scene, camera, self.size)
@@ -519,6 +669,7 @@ class SourceMotion:
 
         start, end = shot['start'], shot['end']
         self.shot_rows = self.rows[start - 1:end]
+        self.initial_cast = None
         self.reaches = reach_targets(self.shot_rows, self.size) if len(joints) > 1 else {}
         self.reach_pairs = {}
         self.inverted = {}
@@ -531,10 +682,21 @@ class SourceMotion:
             from support_rise import fit_exit
             fit_exit(self, scene, shot, objects, joints, camera)
         uv = any('uv' in entry for a in joints for entry in shot['tracks'][a])
-        if not uv and not self.reaches:
+        free = not shot.get('reaches') and not shot.get('handoffs')
+        empty = _empty_rows(self.shot_rows, scene.render.fps / scene.render.fps_base) if free else []
+        if not uv and not self.reaches and not empty:
             return
         poses, matrices, projected = self._sample(scene, self.shot_rows, joints, camera)
         initial = pair_tracks(self.shot_rows, projected, *self.size)
+        if free:
+            reference = projected
+            if empty:
+                _, _, extra = self._sample(scene, empty, joints, camera, include_empty=True)
+                reference = projected | extra
+            self.initial_cast = reference, initial
+            if not uv and not self.reaches:
+                scene.frame_set(start)
+                return
         if self.reaches:
             fit_facing(self, scene, shot, objects, joints, poses, matrices, projected, initial)
             # A subsequent floor correction can move a whole person up. Keep
@@ -745,13 +907,23 @@ class SourceMotion:
         tracks = _targets(self.shot_rows, pairs, self.size, locked, occupied, projected, held, radii)
         changes, support = defaultdict(dict), {}
         holds = {}
-        if not shot.get('reaches') and not shot.get('handoffs') and any(r.get('repeat_previous') for r in self.shot_rows):
+        fps = scene.render.fps / scene.render.fps_base
+        free = not shot.get('reaches') and not shot.get('handoffs')
+        # Sample only bounded detector dropouts, after pairing. The extra
+        # scene poses are local to this pass and never count as detections.
+        empty = [r for r in _empty_rows(self.shot_rows, fps) if r['frame'] not in poses] if free and tracks else []
+        if empty:
+            extra = self._sample(scene, empty, joints, camera, include_empty=True)
+            reserve_plants(self, extra[0], occupied)
+            poses.update(extra[0])
+            matrices.update(extra[1])
+            projected.update(extra[2])
+        if free and any(r.get('repeat_previous') for r in self.shot_rows):
             for a in joints:
                 if not self.links[a].held and any(k.get('pose') == {} for k in shot['tracks'][a]):
                     repeats = empty_holds(self.shot_rows, list(object_keys(shot['tracks'][a], start, end)))
                     for j in CHAINS:
                         holds[a, j] = _fit_groups(repeats, poses, matrices, a, j)
-        fps = scene.render.fps / scene.render.fps_base
         for key, values in tracks.items():
             if not values:
                 continue
@@ -763,22 +935,29 @@ class SourceMotion:
             actor = objects[a].name
             groups = holds.get((a, j), {})
             inferred = {}
-            if not (shot.get('reaches') or shot.get('handoffs') or self.links[a].held):
+            if free and not self.links[a].held:
                 inferred = _occluded(self.shot_rows, pairs, projected, self.size, key, values, occupied,
-                                     track.bottom[TAGS[j + 1]], planted[actor], fps)
+                                     track.bottom[TAGS[j + 1]], planted[actor], fps, tracks, self.initial_cast)
                 if inferred:
-                    combined = values | {f: goal for f, (goal, _) in inferred.items()}
-                    values = dict(sorted(combined.items()))
                     repeated = {}
                     for f in inferred:
                         if self.shot_rows[f - start].get('repeat_previous'):
                             repeated[f] = repeated.get(f - 1, f - 1)
-                    groups = groups | _fit_groups(repeated, poses, matrices, a, j)
+                    shared = _fit_groups(repeated, poses, matrices, a, j, inferred=True)
+                    # Never solve a rejected copy independently of its head.
+                    rejected = {head for f, head in repeated.items() if f not in shared}
+                    for f in list(inferred):
+                        if repeated.get(f, f) in rejected:
+                            del inferred[f]
+                            shared.pop(f, None)
+                    groups = groups | shared
+                    combined = values | {f: goal for f, (goal, _) in inferred.items()}
+                    values = dict(sorted(combined.items()))
             for f, target in values.items():
                 i = f - start
                 group = groups.get(f, (f,))
                 if not group or any(n not in poses or (a, j) in occupied.get(n, ())
-                                    or pairs[n].get(a) != track_id for n in group[1:]):
+                                    or (n not in inferred and pairs[n].get(a) != track_id) for n in group[1:]):
                     continue
                 if j < 4 and any(track.bottom[TAGS[j + 1]][n - start] < .02 or
                                  n in planted[actor] or n - 1 in planted[actor] for n in group):
@@ -792,6 +971,10 @@ class SourceMotion:
                 fade = 1.
                 for n, identity in lost:
                     if (a, j) in occupied.get(n, ()):
+                        continue
+                    # A successfully fitted bridge under the previous ID ends
+                    # the loss, but its rotation is not a prior for this ID.
+                    if n == f - 1 and n in changes[a] and changes[a][n][j:j + 2].any():
                         continue
                     other = self.shot_rows[n - start]
                     if identity is not None and n in tracks.get((a, j, other.get('shot'), identity), {}):
@@ -823,6 +1006,9 @@ class SourceMotion:
         for a, keys in changes.items():
             if keys:
                 _bake(scene, joints[a], keys, start, end)
+        for row in empty:
+            for samples in (poses, matrices, projected):
+                del samples[row['frame']]
         reached = fit_reaches(self, scene, shot, objects, joints, poses, matrices, pairs, locked, occupied, support)
         if shot.get('reaches'):
             from support_gesture import fit_gestures

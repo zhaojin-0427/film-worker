@@ -23,9 +23,9 @@ from .settings import atomic_json, object_hash
 from .state import slot
 
 SEGMENT_LIMIT = 112
-SOURCE_ACTIONS = '''移动机位时，用分散在画面各处的静景特征和近景承重关节的连续投影联合校准推拉、摇移、滚转，考虑远近视差。按遮挡前后的脸、衣着和运动方向续接角色，检测编号仅供局部参考。
+SOURCE_ACTIONS = '''移动机位时，用分散在画面各处的静景特征和近景承重关节的连续投影联合校准推拉、摇移、滚转，考虑远近视差。遮挡后重新出现时，按前后的脸、衣着、肩髋朝向和运动方向续接角色，检测编号仅供局部参考。多人交叉先辨清各自躯干，再接同侧肢体。
 保留近景裁切和画外位置。screen_h 按完整直立身高估算，可大于 1。anchor 是从根沿世界竖直方向的高度比例，0.92 只在直立时近似面部。倾身、腾空或倒置时从髋与支点推回根位置。原片重复画格逐人核对，整幅重复时相机和全场人物的根与全身姿态首尾设相同键。保留配角独立微动，停顿间即使只有一帧过渡也单独设键。
-翻腾时逐侧跟住髋→膝→踝和鞋端轮廓，标出蹬离、过顶、交叉、屈膝、回落与出入画。短时遮挡从两端沿同侧骨链续接，保留弧顶与透视缩短。丢点或腿交叉时不按屏幕左右换腿，不凭缺测推断落地或出画。
+翻腾时逐侧跟住髋→膝→踝和鞋端轮廓，标出蹬离、过顶、交叉、屈膝、回落与出入画。根据鞋底朝向、遮挡次序和透视缩短，连续核对膝踝相对镜头的远近。短时遮挡从两端沿同侧骨链续接，保留弧顶与快速摆腿。丢点或腿交叉时不按屏幕左右换腿，不凭缺测推断落地或出画。
 按连续髋宽、肩宽及左右次序分别校准骨盆 rot 和胸口 torso，保住已对齐的头位与机位。侧身重叠、遮挡或单帧换序时看前后轮廓，不据此翻身或交换双手。
 逐人沿自身肩→肘→腕追踪两手，手或物先入画就从首次可见帧设键。分清伸向谁的哪侧手、前臂、上臂、肩或道具。接近、保持、松开、收手时双方同步设键。换接触部位时对齐换点前后两帧的肘弯和手端轨迹，靠近时屈肘，避免前臂穿过对方胸口。松手后看被碰者的头相对髋向哪边避让，短时遮挡按前后肩线续接倾身。保留投影间距和纵深，近不等于接触。凭轮廓确认持物手，交接小件用独立单件和 handoffs。
 手离肩后若袖口或衣缘仍被拉紧，同步给牵拉者的支撑脚、上身、伸手和被拉者的转背、抬肘、腾起设键，保持受力方向至实际松开。按肩髋中点的相对偏移核对牵拉者倾向，伸臂与躯干回正分开设键。从接近到松手逐人核对脚相对髋的位置、站距和两人近侧鞋的间距，按承重分段设换脚、迈步与站稳键。腾起时核对左右膝踝、两鞋高差和头顶留白。只在直接接触时填 reaches，隔衣牵拉的推断写进记录，不延长贴肩，不另建服饰。
@@ -50,7 +50,7 @@ class ReviewFormatError(EngineeringValidationError):
     """The reply has no usable verdict. A valid block must never be retried as a pass."""
 
 
-def sheets(root, frames, *, paired, numbers=None, prefix=None, detail=False):
+def sheets(root, frames, *, paired, numbers=None, prefix=None, detail=False, single_pass=False):
     """Every numbered frame is included. Crop nothing, lift only the dark reference half."""
     numbers = numbers or range(1, len(frames) + 1)
     count = len(numbers)
@@ -58,15 +58,25 @@ def sheets(root, frames, *, paired, numbers=None, prefix=None, detail=False):
              else max(84, min(224, round(4000 / math.sqrt(count)))))
     height = round(width * frames.width_ratio)
     height = max(48, min(height, 480 if detail else 256))
-    columns = min(count, max(1, 1820 // width))
+    cells = zip(numbers, frames.read(numbers), strict=True)
+    if single_pass and not detail and frames.focus:
+        # Decode in timeline order, but send cached detail pairs only on the large sheets.
+        count -= len(frames.focus)
+        cells = ((n, image) for n, image in cells if n not in frames.focus)
+    columns = max(1, min(count, 1820 // width))
     row_height = height * (2 if paired else 1) + 18
     rows = max(1, 1750 // row_height)
     per_page = rows * columns
     pages = []
     prefix = prefix or ("pairs" if paired else "source")
-    for index, (number, image) in enumerate(zip(numbers, frames.read(numbers), strict=True)):
+    for index, (number, image) in enumerate(cells):
         cell = index % per_page
         if cell == 0:
+            if single_pass and count - index < per_page:
+                # Fit the last page to its actual cells without shrinking either image.
+                left = count - index
+                columns = min(range(math.ceil(left / rows), columns + 1),
+                              key=lambda c: (c * math.ceil(left / c), -c))
             page = Image.new("RGB", (columns * width, row_height * min(rows, math.ceil((count-index)/columns))), "#1d2025")
             draw = ImageDraw.Draw(page)
         x, y = cell % columns * width, cell // columns * row_height
@@ -81,7 +91,7 @@ def sheets(root, frames, *, paired, numbers=None, prefix=None, detail=False):
         draw.text((x + 2, y + row_height - 16), f"F{number}", fill="white")
         if cell + 1 == per_page or index + 1 == count:
             file = root / f"{prefix}-{len(pages):03}.jpg"
-            page.save(file, quality=89)
+            page.save(file, quality=89, optimize=single_pass)
             pages.append(file)
     return pages
 
@@ -952,10 +962,11 @@ def refine(worker, phase, plan, instruction):
             # Source context may overlap. The writable frame ranges never do.
             visible = numbers if paired or scope is not None else range(max(shot['start'], start - 2),
                                                                         min(shot['end'], end + 2) + 1)
-            images = sheets(worker.root, frames, paired=paired, numbers=visible, prefix=tag, detail=detail)
+            images = sheets(worker.root, frames, paired=paired, numbers=visible, prefix=tag, detail=detail,
+                            single_pass=single_pass)
             if frames.focus:
                 images += sheets(worker.root, frames, paired=True, numbers=sorted(frames.focus),
-                                 prefix=tag + '-detail', detail=True)
+                                 prefix=tag + '-detail', detail=True, single_pass=single_pass)
                 frames.focus.clear()
             tasks.append((shot, numbers, tag, images, focus, visible))
         if paired:
@@ -966,14 +977,11 @@ def refine(worker, phase, plan, instruction):
     def run(task):
         shot, numbers, tag, images, focus, visible = task
         start, end = numbers[0], numbers[-1]
-        tracks = {'$camera': shot['camera'], **shot['tracks']}
-        objects = {key: {field: value for field, value in spec.items() if field != 'parts'}
-                   for key, spec in plan['objects'].items() if key in tracks}
-        samples = {name: sample_track(keys, start, end) for name, keys in tracks.items()}
-        dense = [name for name, keys in tracks.items() if len(keys) == shot['end'] - shot['start'] + 1]
         mode = ('每格上为原片，下为白模。逐帧核对可见穿模、接触、位置、朝向、裁切、遮挡及动作连续性。'
                 if paired else '原片连续帧。范围外相邻帧只供衔接参考。逐人核对身份、前后遮挡、出入画和支撑脚。'
                                '按同一镜头的运镜细化转向、接触、交接和停顿，动作跨段时核对两端速度及重心，避免换人或跳变。')
+        if single_pass:
+            mode += '附图已从对比片解出，按源帧号合并大小图，逐帧核对整段。'
         if focus:
             mode += f'重点对照 F{compact(focus)} 及相邻画面。算法提示只用来定位，凭可见差异判断。'
         if single_pass and (risks := [n for n in numbers if n in required]):
@@ -997,6 +1005,11 @@ def refine(worker, phase, plan, instruction):
 {"action":"block","notes":"严重可见问题","issues":[{"start":起帧,"end":末帧,"source":"原片可见现象","difference":"白模具体可见偏差或量化差值","fix":"本段修正措施"}]}。
 禁止仅记录严重问题。纯遮挡、微差或仅有推测时不阻断，在 pass 的 notes 注明依据。'''
         else:
+            tracks = {'$camera': shot['camera'], **shot['tracks']}
+            objects = {key: {field: value for field, value in spec.items() if field != 'parts'}
+                       for key, spec in plan['objects'].items() if key in tracks}
+            samples = {name: sample_track(keys, start, end) for name, keys in tracks.items()}
+            dense = [name for name, keys in tracks.items() if len(keys) == shot['end'] - shot['start'] + 1]
             response = f"""对有确切依据的明显偏差做连续修正。严禁把可见穿模或严重偏差仅记在 notes 中放行。
 若修改，给 {{"action":"patch","notes":"中文修改记录","changes":{{"对象ID":[{{"f":帧号,"pose":{{"torso":[角度,0,0]}}}}]}}}}。
 只给需要修改的字段，限本段。先处理最重要的转折，约 1200 token 内。不要返回完整镜头表。
